@@ -73,6 +73,10 @@ def open_triplet(
         raise ValueError(
             "Select three distinct files with the explicit import policy's RAW suffix"
         )
+    if frozen_roles is None and decode_cache is not None:
+        # A completed run already classified these exact RAWs. Verify their
+        # contents below before reusing the recorded order, even on a cache miss.
+        frozen_roles = getattr(decode_cache, "automatic_roles", None)
     if frozen_roles is not None or raw_import == STANDARD_MONO_IMPORT:
         red, green, blue = map(str, paths)
     else:

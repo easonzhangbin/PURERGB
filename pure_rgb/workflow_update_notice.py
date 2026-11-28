@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "裁切、拉直和翻转可以沿用已有密度，100% 优先更新可见区域的原像素。\n"
-            "切换 Nikon CMS 或 FlexColor 时，先显示所选引擎的预览，再刷新细节。"
+            "拖动滑杆时优先显示小预览，松手后再精化并应用已确认的除尘。\n"
+            "切回引擎、退出放大时可复用精确预览，100% 查看与 RAW 重开更快。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

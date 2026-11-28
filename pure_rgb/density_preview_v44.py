@@ -143,6 +143,7 @@ class DensityPreviewCache:
         self.entries = OrderedDict()
         self.samples = OrderedDict()
         self.engine_proxy_samples = OrderedDict()
+        self.native_transient_samples = OrderedDict()
         self.original_base_samples = OrderedDict()
         self.original_meter_values = OrderedDict()
         self.original_highlight_measurements = OrderedDict()
@@ -683,8 +684,7 @@ class DensityPreviewCache:
         if selected is None:
             return None
         entry, render_config = selected
-        interactive = bool(viewport is None and request.get("interactive_edge")
-                           and entry["cache_hit"])
+        interactive = viewport is None and request.get("interactive_edge") is not None
         if interactive:
             edge = request["interactive_edge"]
             factor = max(1, (max(size) + edge * step - 1) // (edge * step))
@@ -835,6 +835,7 @@ class DensityPreviewCache:
         self.film_domains.clear()
         self.samples.clear()
         self.engine_proxy_samples.clear()
+        self.native_transient_samples.clear()
         self.original_base_samples.clear()
         self.original_meter_values.clear()
         self.original_highlight_measurements.clear()
@@ -857,7 +858,8 @@ class DensityPreviewCache:
 
     @property
     def cache_report(self):
-        samples = (*self.samples.values(), *self.engine_proxy_samples.values())
+        samples = (*self.samples.values(), *self.engine_proxy_samples.values(),
+                   *self.native_transient_samples.values())
         return dict(retained_source_bytes=int(self.session.source.nbytes) if self.certificate else 0,
                     derived_bytes=sum(item["pixels"].nbytes for item in samples
                                       if "pixels" in item)
@@ -900,6 +902,7 @@ class DensityPreviewCache:
         self.film_domains.clear()
         self.samples.clear()
         self.engine_proxy_samples.clear()
+        self.native_transient_samples.clear()
         self.original_base_samples.clear()
         self.original_meter_values.clear()
         self.original_companion = None

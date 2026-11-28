@@ -590,8 +590,9 @@ def try_original_density_screen(owner, request, recipe, mode):
     direction = recipe.get("output_orientation")
     native_tone = mode == "native" and request.get("tone_edit") is True and not engine_proxy
     edge = request.get("interactive_edge")
+    alternate_drag = bool((nikon or flex) and edge and not engine_proxy)
     fit_edge = request.get("fit_edge", 1400) if native_tone else 1400
-    if engine_proxy:
+    if engine_proxy or alternate_drag:
         fit_edge = edge
     viewport = None
     if "viewport" in request:
@@ -603,12 +604,12 @@ def try_original_density_screen(owner, request, recipe, mode):
     phase = oriented_source_sample_roi(rectangle, direction, step)
     lab = wanted.lab
     approximate = (
-        (native_tone or engine_proxy or crop_grid) and stage == "lab"
+        (native_tone or engine_proxy or alternate_drag or crop_grid) and stage == "lab"
         and viewport is None and step > 1
         and lab.clahe_strength == lab.glow_amount == lab.halation_strength == 0
         and (lab.sharpen == 0 or lab.sharpen_method == SharpenMethod.USM)
     )
-    if engine_proxy and (highlight or stage == "lab" and not approximate):
+    if (engine_proxy or alternate_drag) and (highlight or stage == "lab" and step > 1 and not approximate):
         return None
     repair_proxy = (request.get("defer_repair") is True and native_tone and viewport is None
                     and edge is not None and (approximate or stage == "base"))
@@ -627,7 +628,7 @@ def try_original_density_screen(owner, request, recipe, mode):
         config = film_config(config, film)
     config = original_config(config, roi, shape)
     finer_key = None
-    interactive = engine_proxy
+    interactive = engine_proxy or alternate_drag
     if (edge and native_tone and viewport is None
             and not highlight and (approximate or stage == "base")
             and cache.original_screen_base is not None):
@@ -641,18 +642,19 @@ def try_original_density_screen(owner, request, recipe, mode):
                 finer_key = normal_key
                 step *= factor
                 phase = oriented_source_sample_roi(rectangle, direction, step)
-    if repair_proxy and not interactive:
-        # No settled frame is required to render the first repaired-photo
-        # drag. Reuse the original meter and sample only the small display grid.
-        step *= max(1, (max(size) + edge * step - 1) // (edge * step))
-        phase = oriented_source_sample_roi(rectangle, direction, step)
-        interactive = True
     if (edge and edge <= _METER_PROXY_MAX_EDGE and native_tone and viewport is None
             and not interactive and not highlight and not headroom and not print_ev
-            and (request.get("metering_edit") is True or _meter_drag_changes_process(cache, config))):
+            and (request.get("metering_edit") is True or not cache.original_meter_values
+                 or _meter_drag_changes_process(cache, config))):
         drag = _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge)
         if drag is not None:
             return drag
+    if (edge and native_tone and viewport is None and not interactive
+            and (approximate or stage == "base") and (not highlight or repair_proxy)):
+        # A dense or uncached Fit grid must not hold up the first edited frame.
+        step *= max(1, (max(size) + edge * step - 1) // (edge * step))
+        phase = oriented_source_sample_roi(rectangle, direction, step)
+        interactive = True
     # Legacy Flex needs exactly the same ROI-origin fit grid as saving.
     from .endpoint_study import FIT_REFERENCE_STRIDE
 
@@ -667,8 +669,7 @@ def try_original_density_screen(owner, request, recipe, mode):
     key = _key([*sample_identity, native_rect, native_step, config.to_dict(), stage])
     # The quick engine frame must leave reusable exact renders available for
     # the following refinement.
-    samples = cache.engine_proxy_samples if engine_proxy else cache.samples
-    sample_limit = 2 if engine_proxy else 3
+    samples = cache.engine_proxy_samples if engine_proxy or alternate_drag else cache.samples
     # Reuse an exact sample when both sides of a requested highlight blend
     # are ready. A cached baseline alone would still require full-grid Lab
     # for the reference and give the two sides different neighbourhoods.
@@ -685,6 +686,11 @@ def try_original_density_screen(owner, request, recipe, mode):
         # The reference and baseline must share the CPU Lab and tone path.
         backend = ["highlight-cpu"] if highlight else []
         key = _key([*sample_identity, native_rect, native_step, config.to_dict(), stage, *backend])
+    if (mode == "native" and (viewport is not None or (approximate and native_tone))
+            and key not in samples):
+        # Keep frequent reduced-scale edits and moving 100% tiles from
+        # evicting exact Fit grids used when returning to the full view.
+        samples = cache.native_transient_samples
     export = native_export_settings(config)
     if highlight:
         from .highlight_workflow import _configuration
@@ -758,9 +764,9 @@ def try_original_density_screen(owner, request, recipe, mode):
         cache.measurement_calls += int(not hit)
     else:
         samples.move_to_end(key)
-    while len(samples) > sample_limit:
+    while len(samples) > (3 if samples is cache.samples else 2):
         samples.popitem(last=False)
-    if (mode == "native" and not engine_proxy and finer_key is None
+    if (mode == "native" and not interactive and finer_key is None
             and viewport is None and not highlight and stage == "base"):
         fit_base = cached["base_sample_key"]
         if fit_base in cache.original_base_samples:

@@ -345,7 +345,7 @@ class FlexDraftPreview:
             self.reference = dict(key=key, identity=identity, pixels=immutable)
         return reference, "已保存原生参考"
 
-    def try_render(self, recipe, full=False, sample_step_override=None):
+    def try_render(self, recipe, full=False, sample_step_override=None, interactive_edge=None):
         from .output_orientation import orient_codes
         from .workspace import output_rectangle
 
@@ -353,14 +353,18 @@ class FlexDraftPreview:
             raise ValueError("Flex预览分辨率必须为布尔值")
         if sample_step_override is not None and (type(sample_step_override) is not int or sample_step_override < 1):
             raise ValueError("Flex精细预览步长必须为正整数")
+        if interactive_edge is not None and (full or sample_step_override is not None
+                or type(interactive_edge) is not int or interactive_edge < 1):
+            raise ValueError("Flex拖动预览尺寸只适用于适应窗口")
         if not self._eligible(recipe):
             return None
         icc = self._icc()
         source, source_key = self._source()
         rectangle = output_rectangle(recipe, self.owner.manifest["roi"], source.shape)
         x0, y0, x1, y1 = rectangle
+        edge = PREVIEW_LONG_EDGE if interactive_edge is None else interactive_edge
         step = (sample_step_override if sample_step_override is not None else
-                1 if full else max(1, int(np.ceil(max(x1 - x0, y1 - y0) / PREVIEW_LONG_EDGE))))
+                1 if full else max(1, (max(x1 - x0, y1 - y0) + edge - 1) // edge))
         direction = recipe.get("output_orientation")
         phase_roi = oriented_source_sample_roi(rectangle, direction, step)
         analysis = Analysis(**self.owner.manifest["density_window"]["analysis"])
@@ -375,7 +379,10 @@ class FlexDraftPreview:
         current = orient_codes(self.owner._finish(
             pixels, recipe, MODE, fit=not full and sample_step_override is None,
         ), direction)
-        reference, label = self._reference(rectangle, direction, step, icc, before)
+        if interactive_edge is None:
+            reference, label = self._reference(rectangle, direction, step, icc, before)
+        else:
+            reference, label = current, ""
         if current.shape != reference.shape or actual_icc != icc:
             raise ValueError("Flex快速预览／调整前几何或ICC不一致")
         receipt["preview"].update(

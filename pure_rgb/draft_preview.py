@@ -422,7 +422,8 @@ class DraftPreview:
         )
         edge = request.get("interactive_edge")
         if (edge and max(current.shape[:2]) <= edge
-                and (request.get("repair_plan") is None or request.get("engine_proxy") is True)):
+                and (request.get("repair_plan") is None or request.get("engine_proxy") is True
+                     or request.get("defer_repair") is True)):
             label = "引擎快速预览" if request.get("engine_proxy") else "拖动预览"
             self.preview_quality.update(approximate=edge < 1400, interactive_frame=True, label=label)
             return current, current, icc
@@ -451,7 +452,9 @@ class DraftPreview:
                 from .flex_draft_preview_v40 import FlexDraftPreview
 
                 self.flex_preview = FlexDraftPreview(self)
-            result = self.flex_preview.try_render(recipe, full=full)
+            result = self.flex_preview.try_render(
+                recipe, full=full, interactive_edge=request.get("interactive_edge"),
+            )
             if result is not None:
                 pixels, reference, icc, step, receipt = result
                 self.sample_step = step
@@ -526,7 +529,7 @@ class DraftPreview:
             longest = max(before.shape[:2])
             step = max(1, (longest + fit_edge - 1) // fit_edge)
             edge = request.get("interactive_edge")
-            drag_ready = bool(edge and warm_anchor and anchor.get("pixels") is not None)
+            drag_ready = edge is not None
             factor = (longest + edge * step - 1) // (edge * step) if drag_ready else 1
             step *= factor
             self.sample_step = step
@@ -534,7 +537,7 @@ class DraftPreview:
                 np.ascontiguousarray(sample_oriented(before, None, direction, step)),
                 recipe, mode, fit=True,
             )
-            if factor > 1 or (native_tone and drag_ready):
+            if drag_ready:
                 self.reference_label = ""
                 self.preview_quality = dict(mode="draft-anchor-screen", approximate=True,
                     interactive_frame=True, label="拖动预览", sample_step=step, full_output_size=self.output_size)

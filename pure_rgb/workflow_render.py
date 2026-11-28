@@ -582,20 +582,38 @@ def render(request, *, emit_callback=None, prepared_source=None):
                     report["density_window"] = asdict(actual_window)
             if spatial_controls:
                 from .spatial_workflow_v31 import encode_spatial_workflow
+                from .workflow_performance import system_memory_pressure
 
-                payload, _, spatial_info, spatial_snapshot = encode_spatial_workflow(
-                    processor,
-                    source,
-                    adjusted,
-                    records,
-                    roi,
-                    spatial_controls,
-                    source_key=_export_source_key(processor, adjusted, records),
-                    highlight=highlight_controls,
-                    point=float_controls,
-                    film=recipe.get("native_film"),
-                    print_ev=print_ev,
-                )
+                source_key = _export_source_key(processor, adjusted, records)
+                spatial_certificate = None
+                try:
+                    if (only_mode == "native" and prepared_source is None
+                            and import_cache is None
+                            and system_memory_pressure() not in ("warning", "critical")):
+                        from .immutable_source_v44 import ImmutableSourceCertificate
+
+                        # No other renderer needs the decoded cache in a Native-only run.
+                        # Keep one immutable source for the repeated metering and render checks.
+                        with span("seal_spatial_export_source"):
+                            spatial_certificate = ImmutableSourceCertificate.create(source)
+                            source = spatial_certificate.source
+                            processor.release_source_cache()
+                    payload, _, spatial_info, spatial_snapshot = encode_spatial_workflow(
+                        processor,
+                        source,
+                        adjusted,
+                        records,
+                        roi,
+                        spatial_controls,
+                        source_key=source_key,
+                        highlight=highlight_controls,
+                        point=float_controls,
+                        film=recipe.get("native_film"),
+                        print_ev=print_ev,
+                    )
+                finally:
+                    if spatial_certificate is not None:
+                        spatial_certificate.close()
                 report["native_spatial_processing"] = spatial_info
                 report["native_spatial_snapshot"] = spatial_snapshot
             elif headroom or (print_ev and not highlight_controls):

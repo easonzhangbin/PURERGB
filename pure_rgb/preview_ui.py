@@ -196,6 +196,7 @@ class Canvas(QWidget):
         self.current = self.reference = None
         self.interactive_image = None
         self.interactive_mode_text = None
+        self._fit_interactive_image = False
         self.empty_message = "正在载入已计算样片…"
         self.zoom = 1.0
         self.sample_scale = 1
@@ -395,6 +396,7 @@ class Canvas(QWidget):
     def set_images(self, current, reference, text, reset=False):
         self.interactive_image = None
         self.interactive_mode_text = None
+        self._fit_interactive_image = False
         self.clear_detail()
         self.current, self.reference, self.mode_text = current, reference, text
         if reset or self.fit_mode:
@@ -403,12 +405,14 @@ class Canvas(QWidget):
             self._schedule_detail()
         self.update()
 
-    def set_interactive_image(self, image, mode_text=None):
-        mode_changed = self.interactive_mode_text != mode_text
+    def set_interactive_image(self, image, mode_text=None, *, keep_view=False):
+        fit_image = image is not None and bool(mode_text) and not keep_view
+        mode_changed = self.interactive_mode_text != mode_text or self._fit_interactive_image != fit_image
         if self.interactive_image is image and not mode_changed:
             return
         self.interactive_image = image
         self.interactive_mode_text = mode_text if image is not None else None
+        self._fit_interactive_image = fit_image
         if image is not None:
             # This packet arrives on the GUI thread already colour-managed.
             # Present it in this event instead of waiting for a second update.
@@ -425,7 +429,7 @@ class Canvas(QWidget):
 
     def displayed_image(self):
         if (self.current is not None and self.interactive_image is not None
-                and (self.fit_mode or not self.interactive_mode_text)
+                and (self.fit_mode or not self._fit_interactive_image)
                 and not self.split
                 and not (self.photo_lens and self.photo_lens.active)):
             return self.interactive_image
@@ -586,7 +590,7 @@ class Canvas(QWidget):
     def paint_photos(self, painter):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         image = self.displayed_image()
-        if image is self.interactive_image and self.interactive_mode_text:
+        if image is self.interactive_image and self._fit_interactive_image:
             # The selected engine can use a newly applied output crop. Fit
             # its quick frame without changing the last exact image's geometry.
             size = image.size().toSizeF() * self._fit_scale(image)

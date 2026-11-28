@@ -66,6 +66,13 @@ class LivePreview(QObject):
             active, process = self.active, self.process
             packet = dict(action="supersede", token=self.latest)
             pending = self.pending
+            if (active.get("warm_source") and pending
+                    and active.get("manifest") == pending.get("manifest")
+                    and active.get("manifest_sha256") == pending.get("manifest_sha256")
+                    and self._source_context(active) == self._source_context(pending)):
+                # A slider on this photo needs the very same in-progress
+                # decode. Let it finish once and pump just the newest value.
+                return
             if (pending and pending.get("release_priority") is True
                     and "interactive_edge" in active and "interactive_edge" not in pending
                     and self._forwarded is None and not self.restarting and not self.stopping
@@ -136,6 +143,12 @@ class LivePreview(QObject):
         self._notify_superseded()
         self.pump()
 
+    def warm_source(self, request):
+        if self.active or self.pending or self.stopping or self.restarting:
+            return
+        if self.cached_source_context != self._source_context(request):
+            self.submit({**request, "warm_source": True})
+
     def pump(self, gate_checked=False):
         if self.active or not self.pending or self.stopping or self.restarting:
             return
@@ -148,6 +161,7 @@ class LivePreview(QObject):
 
             def resume_failed(error):
                 self._gate_waiting = False
+                warming = self.pending and self.pending.get("warm_source")
                 self.pending = None
                 self.active = None
                 if self.process is not None:
@@ -156,7 +170,7 @@ class LivePreview(QObject):
                         self.process = None
                     else:
                         self.process.kill()
-                if not self.stopping:
+                if not self.stopping and not warming:
                     self.failed.emit(self.latest, "无法启动画面预览：" + str(error))
 
             if self.prewarm_gate.defer(resume, resume_failed):
@@ -227,9 +241,11 @@ class LivePreview(QObject):
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart and self.process is not None:
             process = self.process
+            warming = self.pending and self.pending.get("warm_source")
             self.process, self.active, self.pending = None, None, None
             process.deleteLater()
-            self.failed.emit(self.latest, "无法启动画面预览")
+            if not warming:
+                self.failed.emit(self.latest, "无法启动画面预览")
 
     def read(self):
         if self.process is None:
@@ -248,6 +264,8 @@ class LivePreview(QObject):
                 continue
             if event.get("type") == "progress":
                 if self.active and self.active["token"] == self.latest:
+                    if self.active.get("warm_source"):
+                        continue
                     if event.get("token", self.latest) != self.latest:
                         continue
                     message = str(event.get("message") or "正在更新预览…")
@@ -260,6 +278,7 @@ class LivePreview(QObject):
                 if self._forwarded is not None and event.get("token") != self.active["token"]:
                     self.discard(event)
                     continue
+                warmed = self.active and self.active.get("warm_source") is True
                 cache = event.get("preview_cache")
                 if (type(cache) is dict and all(type(cache.get(key)) is int and cache[key] >= 0
                                                for key in ("retained_source_bytes", "derived_bytes"))):
@@ -279,7 +298,9 @@ class LivePreview(QObject):
                         self._drag_pipe_deadline = time.monotonic() + _DRAG_PIPE_POLL_WINDOW_SECONDS
                         self.drag_pipe_timer.start()
                     self._notify_superseded()
-                if event.get("token") == self.latest:
+                if warmed:
+                    self.discard(event)
+                elif event.get("token") == self.latest:
                     if event["type"] == "result":
                         self.ready.emit(event)
                     else:
@@ -322,7 +343,7 @@ class LivePreview(QObject):
                              and self.active["token"] != self.latest)
         restart = (self.restarting or stale_pending) and not self.stopping
         pending = self.pending if restart else None
-        if self.active and not self.stopping and not restart:
+        if self.active and not self.active.get("warm_source") and not self.stopping and not restart:
             self.failed.emit(self.latest, "预览进程结束：" + self.errors[-600:])
         for request in (self.active, self._forwarded):
             if request and request.get("preview_transport") == FIT_TRANSPORT:

@@ -155,6 +155,12 @@ def _checked_preview_request(request):
         raise ValueError("预览分辨率参数必须为布尔值")
     if type(request.get("tone_edit", False)) is not bool:
         raise ValueError("交互预览参数必须为布尔值")
+    if "warm_source" in request and (
+        request["warm_source"] is not True or mode != "native" or "draft_recipe" not in request
+        or any(request.get(key) for key in ("interactive_edge", "tone_edit", "viewport",
+                                           "full_resolution", "crop_locator", "repair_plan"))
+    ):
+        raise ValueError("预热请求只准备已导入的原始素材")
     if "metering_edit" in request and (
         request["metering_edit"] is not True or mode != "native" or "interactive_edge" not in request
     ):
@@ -167,11 +173,10 @@ def _checked_preview_request(request):
         raise ValueError("引擎快速预览仅支持独立的小尺寸适应窗口请求")
     defer_repair = request.get("defer_repair") is True
     if "defer_repair" in request and (
-        not defer_repair or mode != "native" or not request.get("repair_plan")
-        or "interactive_edge" not in request or "metering_edit" in request
+        not defer_repair or not request.get("repair_plan") or "interactive_edge" not in request
         or request.get("engine_proxy") or request.get("release_priority")
     ):
-        raise ValueError("除尘只可延后到原生拖动预览结束时重放")
+        raise ValueError("除尘只可延后到拖动预览结束时重放")
     if "defer_reference" in request and (
         request["defer_reference"] is not True or "draft_recipe" not in request
         or full_resolution or request.get("crop_locator")
@@ -199,8 +204,8 @@ def _checked_preview_request(request):
             field == "interactive_edge" and request.get("engine_proxy") is True
             and mode in ("cool-shared-rgb", "flex-endpoint")
         )
-        repair_supported = repaired_engine_proxy or (
-            mode == "native" and (field == "fit_edge" or defer_repair)
+        repair_supported = defer_repair or repaired_engine_proxy or (
+            mode == "native" and field == "fit_edge"
         )
         if ((field == "fit_edge" and mode != "native")
                 or not request.get("tone_edit") or "draft_recipe" not in request
@@ -230,6 +235,7 @@ def _finish_preview_repair(request, session, pixels, reference, icc):
         pixels, reference, provenance = preview_repair(
             request, session, pixels, reference, icc,
             on_progress=lambda progress: emit(**progress),
+            checkpoint=preview_checkpoint(),
         )
     return pixels, reference, provenance, quality
 
@@ -1074,6 +1080,16 @@ def main():
                     else:
                         retained_density.close()
                     retained_density = None
+            if request.get("warm_source"):
+                from .density_preview_v44 import DensityPreviewCache
+
+                session._validate(request)
+                if session.density_preview is None:
+                    session.density_preview = DensityPreviewCache(session)
+                session.density_preview.prepare_source()
+                incoming.check()
+                emit(type="result", token=request["token"], preview_cache=session.density_preview.cache_report)
+                continue
             # A slider gesture can dispatch many tiny frames per second. Skip
             # starting and joining a resource polling thread on each frame.
             measure_resources = "interactive_edge" not in request or os.environ.get("PURE_RGB_DEBUG") == "1"
@@ -1102,12 +1118,16 @@ def main():
                 reference = pixels
             if interactive and max(pixels.shape[:2]) > request["interactive_edge"]:
                 raise ValueError("拖动预览超出请求的采样尺寸")
-            if can_transport_fit(request, pixels, reference, icc,
-                                 repair_ready=repair_provenance is not None or bool((quality or {}).get("repair_deferred"))):
+            viewport = getattr(session, "viewport_result", None)
+            if can_transport_fit(
+                request, pixels, reference, icc,
+                repair_ready=repair_provenance is not None or bool((quality or {}).get("repair_deferred")),
+                viewport=viewport,
+            ):
                 try:
                     records = write_fit_records(
                         request["directory"], request["token"], pixels, reference, icc,
-                        current_only=current_only, reference_cache=fit_reference,
+                        current_only=current_only, reference_cache=fit_reference, detail=viewport is not None,
                     )
                 except OSError as error:
                     if interactive:
@@ -1173,9 +1193,8 @@ def main():
                 sample_step=session.sample_step,
                 output_size=getattr(session, "output_size", None),
                 **(
-                    dict(viewport=session.viewport_result,
-                         detail_id=request.get("detail_id"))
-                    if getattr(session, "viewport_result", None) is not None else {}
+                    dict(viewport=viewport, detail_id=request.get("detail_id"))
+                    if viewport is not None else {}
                 ),
                 reference_label=getattr(session, "reference_label", "已保存版本"),
                 preview_quality=quality,

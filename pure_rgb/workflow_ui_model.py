@@ -1396,6 +1396,8 @@ class WorkflowProject:
         (strength included: it changes the decoded pixels). Photos without
         such a run return None and render exactly as before.
         """
+        from .decoded_cache import source_anchor
+
         photo = photo or self.photo()
         recipe = recipe or self.recipe(photo)
         identity = source_recipe_identity(recipe)
@@ -1410,16 +1412,9 @@ class WorkflowProject:
                     (self.workspace.root / "runs" / job["id"] / "manifest.json")
                     .read_text()
                 )
-                shape = manifest.get("source_shape")
-                anchor = {
-                    "source_shape": shape,
-                    "raw_import_receipt": manifest.get("raw_import_receipt"),
-                }
-                if recipe["flatfield"]:
-                    capture = (
-                        (manifest.get("calibration") or {}).get("provenance") or {}
-                    ).get("capture") or {}
-                    anchor["flatfield_reference_shape"] = capture.get("sensor_shape")
+                anchor = source_anchor(manifest)
+                if not recipe["flatfield"]:
+                    anchor.pop("flatfield_reference_shape")
             except (OSError, ValueError, KeyError, TypeError, StopIteration):
                 continue
             return anchor

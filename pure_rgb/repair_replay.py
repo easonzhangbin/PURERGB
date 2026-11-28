@@ -13,7 +13,9 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +27,7 @@ import tifffile
 
 from .native import sha256
 from .preview_data import verified_pixels
+from .preview_requests_v44 import PreviewSuperseded
 from .repair_bridge import DEFAULT_BACKEND, backend_identity
 from .workspace import write_json
 
@@ -33,6 +36,8 @@ _LOCK = threading.RLock()
 _VERIFIED = OrderedDict()
 _MASK = None
 _BACKEND = None
+_HELPER_POLL_SECONDS = 0.02
+_MAX_HELPER_LINE = 65536
 
 
 def _identity(path):
@@ -237,14 +242,40 @@ def _changed_pixels(actual, original, mask):
     count = 0
     for start in range(0, original.shape[0], 64):
         stop = start + 64
-        changed = np.any(actual[start:stop] != original[start:stop], axis=2)
+        result_rows, source_rows = actual[start:stop], original[start:stop]
+        changed = result_rows[..., 0] != source_rows[..., 0]
+        changed |= result_rows[..., 1] != source_rows[..., 1]
+        changed |= result_rows[..., 2] != source_rows[..., 2]
         if np.any(changed & (mask[start:stop] == 0)):
             raise ValueError("除尘重放在已确认蒙版外改变了像素")
         count += int(np.count_nonzero(changed))
     return count
 
 
-def _run_helper(root, scratch, request, on_progress):
+def _checked_helper_lines(stdout, checkpoint):
+    """Read preview progress without blocking on a quiet or partial pipe line."""
+    descriptor = stdout.fileno()
+    pending = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        while True:
+            checkpoint()
+            if not selector.select(_HELPER_POLL_SECONDS):
+                continue
+            data = os.read(descriptor, _MAX_HELPER_LINE)
+            if not data:
+                break
+            *lines, pending = (pending + data).split(b"\n")
+            for line in lines:
+                yield line.decode("utf-8") + "\n"
+            # UTF-8 consumes up to four bytes per character.
+            if len(pending) > 4 * _MAX_HELPER_LINE:
+                raise ValueError("除尘重放返回数据过大")
+    if pending:
+        yield pending.decode("utf-8")
+
+
+def _run_helper(root, scratch, request, on_progress, *, checkpoint=None):
     path = scratch / "request.json"
     path.write_bytes(_canonical(request))
     argv = [str(root / "runtime/node"), str(Path(__file__).with_suffix(".cjs")), str(path)]
@@ -254,8 +285,9 @@ def _run_helper(root, scratch, request, on_progress):
         try:
             process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=stderr,
                                        text=True, encoding="utf-8")
-            for line in process.stdout:
-                if len(line) > 65536:
+            lines = process.stdout if checkpoint is None else _checked_helper_lines(process.stdout, checkpoint)
+            for line in lines:
+                if len(line) > _MAX_HELPER_LINE:
                     raise ValueError("除尘重放返回数据过大")
                 event = json.loads(line)
                 if event.get("type") == "progress":
@@ -264,10 +296,27 @@ def _run_helper(root, scratch, request, on_progress):
                     raise RuntimeError(event.get("message", "除尘重放失败"))
                 elif event.get("type") == "result":
                     final = event
-            code = process.wait()
+            if checkpoint is None:
+                code = process.wait()
+            else:
+                while True:
+                    checkpoint()
+                    try:
+                        code = process.wait(timeout=_HELPER_POLL_SECONDS)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
             if code != 0 or final is None or final.get("detector_calls") != 0:
                 raise RuntimeError(f"除尘重放未完成，退出码 {code}")
             return final
+        except PreviewSuperseded:
+            if process is not None:
+                # A superseded preview owns only this child. Its synchronous
+                # healer may delay the JS SIGTERM handler. The Python caller
+                # still owns and removes the private scratch directory.
+                process.kill()
+                process.wait()
+            raise
         finally:
             if process is not None and process.poll() is None:
                 process.terminate()
@@ -282,18 +331,20 @@ def _run_helper(root, scratch, request, on_progress):
 
 def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step=1,
                   viewport=None, on_progress=lambda event: None, frame_mapping=None,
-                  mask_destination=None):
+                  mask_destination=None, checkpoint=None):
     """Return new RGB16 pixels plus replay evidence, leaving input unchanged.
 
-    ``on_progress`` may raise to cancel; the helper is stopped and all temporary
-    files are removed. Viewports use the final-output x/y phase exactly. Neither
-    downsampled previews nor tiles claim full-frame donor equivalence.
+    ``on_progress`` may raise to cancel. The live-preview ``checkpoint`` also
+    detects supersession while the helper is quiet. Viewports use the exact
+    final-output x/y phase. Reduced grids have reduced donor context.
     """
     if (not isinstance(pixels, np.ndarray) or pixels.dtype != np.uint16
             or pixels.ndim != 3 or pixels.shape[2] != 3
             or not isinstance(icc, bytes) or not icc):
         raise ValueError("除尘重放需要带ICC的RGB16画面")
     plan = deepcopy(plan)
+    if checkpoint is not None:
+        checkpoint()
     mask, root, backend_stamp, evidence = _verified_plan(plan)
     if frame_mapping is None:
         sampled, grid = _sample_mask(mask, pixels, output_size, sample_step, viewport)
@@ -311,6 +362,8 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
                       mask_pixels=count, outside_mask_changed_pixels=0, detector_calls=0)
     if frame_mapping is not None:
         provenance["frame_mapping"] = deepcopy(frame_mapping)
+    if checkpoint is not None:
+        checkpoint()
 
     def save_mask():
         if mask_destination is not None:
@@ -335,8 +388,13 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
         _write_tiff(source_path, pixels, icc)
         tifffile.imwrite(mask_path, sampled, photometric="minisblack", compression=None, metadata=None)
         temporary_evidence = [(path, _identity(path), sha256(path)) for path in (source_path, mask_path)]
+        if checkpoint is not None:
+            checkpoint()
+        options = {"checkpoint": checkpoint} if checkpoint is not None else {}
         result = _run_helper(root, scratch, dict(backend=str(root), input=str(source_path),
-                             mask=str(mask_path), output=str(result_path)), on_progress)
+                             mask=str(mask_path), output=str(result_path)), on_progress, **options)
+        if checkpoint is not None:
+            checkpoint()
         actual, actual_icc = verified_pixels(dict(path=str(result_path), sha256=sha256(result_path)))
         if actual.shape != pixels.shape or actual_icc != icc:
             raise ValueError("除尘重放结果尺寸或ICC不一致")
@@ -348,6 +406,8 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
             raise ValueError("PURE Neg 引擎在重放期间发生变化")
         provenance.update(changed_pixels=changed_count, algorithm=result["algorithm"],
                           healed=result.get("healed", {}))
+        if checkpoint is not None:
+            checkpoint()
         save_mask()
         return actual, provenance
 

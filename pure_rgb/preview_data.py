@@ -132,8 +132,10 @@ def deflate_rgb_strips(tif, file_size):
     series, page, icc = rgb
     height, width, channels = series.shape
     rows_per_strip = page.rowsperstrip
-    if (page.compression not in (8, 32946) or page.is_tiled or not rows_per_strip
-            or min(rows_per_strip, height) * width * channels * 2 > 16 * 1024**2):
+    if page.compression not in (8, 32946) or page.is_tiled or not rows_per_strip:
+        return None
+    strip_bytes = min(rows_per_strip, height) * width * channels * 2
+    if strip_bytes > 16 * 1024**2:
         return None
     strip_count = (height + rows_per_strip - 1) // rows_per_strip
     if (len(page.dataoffsets) != strip_count or len(page.databytecounts) != strip_count
@@ -141,9 +143,14 @@ def deflate_rgb_strips(tif, file_size):
                    for start, size in zip(page.dataoffsets, page.databytecounts))):
         return None
 
+    # Give decoders larger batches without queuing more than 64 MiB of decoded
+    # pixels at once. Tifffile can include one extra strip beyond buffersize.
+    decoded_strips = (64 * 1024**2) // strip_bytes
+    buffersize = min(8 * 1024**2, (decoded_strips - 1) * min(page.databytecounts))
+
     def strips():
         row = 0
-        for pixels, position, _ in page.segments(maxworkers=min(4, page.maxworkers), buffersize=2 * 1024**2):
+        for pixels, position, _ in page.segments(maxworkers=min(4, page.maxworkers), buffersize=buffersize):
             rows = min(rows_per_strip, height - row)
             if (rows <= 0 or position != (0, 0, row, 0, 0) or pixels is None
                     or pixels.shape != (1, rows, width, channels) or pixels.dtype != np.uint16):

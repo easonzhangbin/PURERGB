@@ -71,17 +71,21 @@ def schedule_lab_grids(shape, config, context, grids):
                 // _FILTER_ALIGNMENT * _FILTER_ALIGNMENT)
     top, bottom = min(starts_y), max(ends_y)
     tile_width = right - left
-    rows = max(1, _TILE_PIXELS // tile_width)
-    bands = [(start, min(start + rows, bottom)) for start in range(top, bottom, rows)]
     # Keep the horizontal SIMD/tail position from the full source. Since the
     # candidate ends on a vector boundary or the real edge, no new scalar
-    # tail can reach a requested pixel through the halo.
-    read_bounds = [(max(0, start - halo), min(height, end + halo)) for start, end in bands]
-    scheduled_pixels = tile_width * sum(high - low for low, high in read_bounds)
-    if scheduled_pixels > height * width * 0.85:
-        return None
-    return LabGridSchedule(tuple(grids), height * width, scheduled_pixels, left, right,
-                           tuple((*band, *read) for band, read in zip(bands, read_bounds)))
+    # tail can reach a requested pixel through the halo. Try a larger band
+    # only when smaller bands overlap enough to make a full pass cheaper.
+    source_pixels = height * width
+    for capacity in (_TILE_PIXELS, 2 * _TILE_PIXELS):
+        rows = max(1, capacity // tile_width)
+        bands = []
+        for start in range(top, bottom, rows):
+            end = min(start + rows, bottom)
+            bands.append((start, end, max(0, start - halo), min(height, end + halo)))
+        scheduled_pixels = tile_width * sum(high - low for _, _, low, high in bands)
+        if scheduled_pixels <= source_pixels * 0.85:
+            return LabGridSchedule(tuple(grids), source_pixels, scheduled_pixels, left, right, tuple(bands))
+    return None
 
 
 def sample_lab_grids(image, config, processor, context, grids, *, check=None):

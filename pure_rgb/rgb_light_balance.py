@@ -660,21 +660,34 @@ def _sample_patches(mosaic, colors, region):
     return mosaic[y0:y1, x0:x1], colors[y0:y1, x0:x1]
 
 
+def _linearize_cfa(values, index, black, white):
+    lo, hi = float(black[index]), float(white[index])
+    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
+        raise ValueError("RAW 的感光通道黑白电平元数据无效。")
+    values = values.astype(np.float32, copy=False)
+    values -= lo
+    values /= hi - lo
+    if not np.isfinite(values).all():
+        raise ValueError("RAW 样本含有无效数值。")
+    return values
+
+
 def _linear_cfa_planes(patch, pattern, black, white):
-    for position in np.unique(pattern):
+    limit = min(len(black), len(white))
+    if pattern.dtype == np.uint8 and pattern.size and limit <= 4:
+        # A small CFA channel table can be scanned without sorting every photosite index.
+        positions = range(int(pattern.min()), int(pattern.max()) + 1)
+    else:
+        positions = np.unique(pattern)
+    for position in positions:
         index = int(position)
-        if index != position or not 0 <= index < min(len(black), len(white)):
+        if index != position or not 0 <= index < limit:
             raise ValueError("RAW 的感光通道黑白电平元数据不完整。")
-        lo, hi = float(black[index]), float(white[index])
-        if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-            raise ValueError("RAW 的感光通道黑白电平元数据无效。")
         mask = pattern == position
-        values = patch[mask].astype(np.float32, copy=False)
-        values -= lo
-        values /= hi - lo
-        if not np.isfinite(values).all():
-            raise ValueError("RAW 样本含有无效数值。")
-        yield index, mask, values
+        values = patch[mask]
+        if not values.size:
+            continue
+        yield index, mask, _linearize_cfa(values, index, black, white)
 
 
 def _cfa_limit(position, values, *, overwrite=False):
@@ -703,6 +716,20 @@ def _summarize_raw(limits):
 
 def _measure_raw_exposure(mosaic, colors, black, white, region):
     patch, pattern = _sample_patches(mosaic, colors, region)
+    if (patch.dtype == np.uint16 and pattern.dtype == np.uint8
+            and patch.size >= 1024 * 1024 and min(patch.shape) >= 2):
+        # A large Bayer patch can avoid allocating a full mask for each CFA site.
+        # Verify every stripe before using its stride, even in a cropped region.
+        offsets = {int(pattern[row, column]): (row, column)
+                   for row in range(2) for column in range(2)}
+        if len(offsets) == 4 and max(offsets) < min(len(black), len(white)):
+            planes = [(index, patch[row::2, column::2], pattern[row::2, column::2])
+                      for index, (row, column) in sorted(offsets.items())]
+            if all(positions.min() == index == positions.max() for index, _, positions in planes):
+                return _summarize_raw([
+                    _cfa_limit(index, _linearize_cfa(values, index, black, white).ravel(), overwrite=True)
+                    for index, values, _ in planes
+                ])
     limits = [_cfa_limit(index, values, overwrite=True)
               for index, _, values in _linear_cfa_planes(patch, pattern, black, white)]
     return _summarize_raw(limits)

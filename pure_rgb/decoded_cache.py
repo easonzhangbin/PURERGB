@@ -401,12 +401,13 @@ class RenderDecodeCache:
     differ from automatic classification take the re-decode path instead.
     """
 
-    def __init__(self, records, manifest, recipe, reference_shape, *, frozen=False):
+    def __init__(self, records, manifest, recipe, reference_shape, *, frozen=False, automatic_roles=None):
         self.records = records
         self.manifest = manifest
         self.recipe = recipe
         self.reference_shape = reference_shape
         self.frozen = frozen
+        self.automatic_roles = automatic_roles
         self._certificate = None
 
     def restore(self, processor, config_document, file_path, params):
@@ -457,10 +458,18 @@ def source_anchor(manifest):
     calibration = manifest.get("calibration") or {}
     provenance = calibration.get("provenance") or {}
     capture = provenance.get("capture") or {}
+    automatic_roles = manifest.get("automatic_roles")
+    roles_proven = (
+        manifest.get("state") == "complete"
+        and manifest.get("raw_hashes_unchanged") is True
+        and automatic_roles is not None
+        and automatic_roles == manifest.get("inputs")
+    )
     return {
         "source_shape": manifest.get("source_shape"),
         "raw_import_receipt": manifest.get("raw_import_receipt"),
         "flatfield_reference_shape": capture.get("sensor_shape"),
+        **({"automatic_roles": automatic_roles} if roles_proven else {}),
     }
 
 
@@ -555,8 +564,10 @@ def render_decode_context(request, recipe, anchor, *, frozen=False):
         else None,
         "source_shape": shape,
     }
+    automatic_roles = anchor.get("automatic_roles")
     return RenderDecodeCache(
-        request["inputs"], manifest, recipe, reference, frozen=frozen
+        request["inputs"], manifest, recipe, reference, frozen=frozen,
+        automatic_roles=deepcopy(automatic_roles) if automatic_roles == request["inputs"] else None,
     )
 
 

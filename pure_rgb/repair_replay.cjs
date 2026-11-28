@@ -40,9 +40,13 @@ async function main() {
   if (source.depth !== 16 || C !== 3 || source.colorChannels !== 3 || source.alpha ||
       !source.icc?.length || coverage.width !== W || coverage.height !== H ||
       coverage.channels !== 1 || coverage.depth !== 8) throw new Error('除尘重放输入尺寸、RGB16、ICC或蒙版无效');
-  const mask = Uint8Array.from(coverage.data, value => value ? 1 : 0);
+  const mask = new Uint8Array(coverage.data.length);
   let pixels = 0;
-  for (const value of mask) pixels += value;
+  for (let index = 0; index < mask.length; index++) {
+    const active = coverage.data[index] ? 1 : 0;
+    mask[index] = active;
+    pixels += active;
+  }
   emit({type: 'progress', fraction: 0.12, message: '按已确认蒙版重放修补', mask_pixels: pixels});
   let healed;
   if (W * H > 4_194_304) {

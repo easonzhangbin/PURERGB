@@ -1,4 +1,4 @@
-"""Bounded RGB16 frames for the desktop worker's fit-preview handoff."""
+"""Bounded RGB16 frames for the desktop worker's fit and detail handoff."""
 
 import hashlib
 import os
@@ -12,20 +12,44 @@ FIT_TRANSPORT = "rgb16-v1"
 MAX_FIT_EDGE = 1600
 _HEADER = struct.Struct("<8sIII")
 _MAGIC = b"PRGB16V1"
+_DETAIL_MAGIC = b"PRGB16D1"
+_MAX_DETAIL_EDGE = 4096
 _MAX_ICC = 4 * 1024**2
 _REFERENCE_ANCHOR = ".fit-reference-anchor.rgb16"
 
 
-def can_transport_fit(request, current, reference, icc, *, repair_ready=False):
+def _bounded_frame_size(width, height, detail):
+    if detail:
+        from .viewport_preview_v43 import MAX_TILE_PIXELS
+
+        return (0 < min(width, height) <= max(width, height) <= _MAX_DETAIL_EDGE
+                and width * height <= MAX_TILE_PIXELS)
+    return 0 < min(width, height) <= max(width, height) <= MAX_FIT_EDGE
+
+
+def can_transport_fit(request, current, reference, icc, *, repair_ready=False, viewport=None):
+    if request.get("viewport") != viewport:
+        return False
+    detail = viewport is not None
+    if detail:
+        from .viewport_preview_v43 import checked_viewport
+
+        try:
+            viewport = checked_viewport(viewport, viewport.get("output_size"))
+        except (AttributeError, ValueError):
+            return False
+        step = viewport["sample_step"]
+        shape = ((viewport["height"] - 1) // step + 1, (viewport["width"] - 1) // step + 1)
     return (
         request.get("preview_transport") == FIT_TRANSPORT
-        and not any(request.get(key) for key in ("full_resolution", "viewport"))
+        and not request.get("full_resolution")
         and (not request.get("crop_locator") or current is reference)
         and (request.get("repair_plan") is None or repair_ready)
         and isinstance(icc, bytes) and 128 <= len(icc) <= _MAX_ICC
         and all(
             image.dtype == np.dtype(np.uint16) and image.ndim == 3 and image.shape[2] == 3
-            and 0 < min(image.shape[:2]) <= max(image.shape[:2]) <= MAX_FIT_EDGE
+            and _bounded_frame_size(image.shape[1], image.shape[0], detail)
+            and (not detail or image.shape[:2] == shape)
             for image in (current, reference)
         )
     )
@@ -36,9 +60,11 @@ def fit_record_paths(directory, token):
     return [directory / f"{token}-{role}.rgb16" for role in ("current", "reference")]
 
 
-def _write_frame(path, image, icc):
+def _write_frame(path, image, icc, *, detail=False):
     height, width = image.shape[:2]
-    header = _HEADER.pack(_MAGIC, width, height, len(icc))
+    if not _bounded_frame_size(width, height, detail):
+        raise ValueError("预览帧格式或尺寸无效")
+    header = _HEADER.pack(_DETAIL_MAGIC if detail else _MAGIC, width, height, len(icc))
     pixels = memoryview(np.ascontiguousarray(image, dtype="<u2")).cast("B")
     digest = hashlib.sha256()
     partial = path.with_suffix(".rgb16.part")
@@ -111,9 +137,11 @@ class FitReferenceCache:
         return record
 
 
-def write_fit_records(directory, token, current, reference, icc, *, current_only=False, reference_cache=None):
+def write_fit_records(
+    directory, token, current, reference, icc, *, current_only=False, reference_cache=None, detail=False,
+):
     paths = fit_record_paths(directory, token)
-    first = _write_frame(paths[0], current, icc)
+    first = _write_frame(paths[0], current, icc, detail=detail)
     try:
         same_frame = current_only or current is reference or (
             current.shape == reference.shape
@@ -122,10 +150,10 @@ def write_fit_records(directory, token, current, reference, icc, *, current_only
         )
         if same_frame:
             second = first.copy()
-        elif reference_cache is not None:
+        elif reference_cache is not None and not detail:
             second = reference_cache.write(paths[1], reference, icc)
         else:
-            second = _write_frame(paths[1], reference, icc)
+            second = _write_frame(paths[1], reference, icc, detail=detail)
     except BaseException:
         paths[0].unlink(missing_ok=True)
         raise
@@ -145,7 +173,8 @@ def read_fit_record(record):
         if len(header) != _HEADER.size:
             raise ValueError("预览帧不完整")
         marker, width, height, icc_size = _HEADER.unpack(header)
-        if (marker != _MAGIC or not 0 < min(width, height) <= max(width, height) <= MAX_FIT_EDGE
+        if (marker not in (_MAGIC, _DETAIL_MAGIC)
+                or not _bounded_frame_size(width, height, marker == _DETAIL_MAGIC)
                 or not 128 <= icc_size <= _MAX_ICC):
             raise ValueError("预览帧格式或尺寸无效")
         icc = stream.read(icc_size)

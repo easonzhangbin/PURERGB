@@ -19,6 +19,8 @@ from .workflow_glass import WORKFLOW_ACCENT
 
 SCOPE_MODES = {"waveform": "波形图", "parade": "RGB分量图", "histogram": "直方图"}
 _BINS = 256
+_SAMPLE_INDEX_BLOCK = 128 * 1024
+_DENSITY_LUT_MAX_COUNT = 16384
 _BACKGROUND = (14, 17, 20)
 _CHANNELS = ((246, 91, 83), (92, 221, 135), (86, 158, 255))
 _BRIGHTNESS = (223, 230, 234)
@@ -123,7 +125,20 @@ def _sample_grid(pixels, maximum):
     columns = min(width, columns, max(1, maximum // rows))
     y = np.linspace(0, height - 1, rows, dtype=np.int64)
     x = np.linspace(0, width - 1, columns, dtype=np.int64)
-    return pixels[np.ix_(y, x)], x
+    if not pixels.flags.c_contiguous:
+        return pixels[np.ix_(y, x)], x
+    if rows == 1:
+        return np.take(pixels[y[0]], x, axis=0, mode="clip")[None, :, :], x
+
+    # Gather packed RGB pixels in blocks without retaining a full index grid.
+    packed = pixels.reshape(-1, 3)
+    sampled = np.empty((rows, columns, 3), dtype=np.uint16)
+    block_rows = max(1, _SAMPLE_INDEX_BLOCK // columns)
+    for first in range(0, rows, block_rows):
+        end = min(first + block_rows, rows)
+        indices = y[first:end, None] * width + x
+        np.take(packed, indices, axis=0, out=sampled[first:end], mode="clip")
+    return sampled, x
 
 
 def compute_scopes(pixels, *, max_pixels=1_048_576):
@@ -167,14 +182,21 @@ def compute_scopes(pixels, *, max_pixels=1_048_576):
 
 
 def _density_image(counts, color):
-    levels = np.log1p(counts.astype(np.float32))
+    max_count = int(counts.max())
+    use_lut = max_count <= _DENSITY_LUT_MAX_COUNT
+    # Most bins share the same few counts. Reuse their encoded colours.
+    values = np.arange(max_count + 1, dtype=np.float32) if use_lut else counts.astype(np.float32)
+    levels = np.log1p(values)
     maximum = float(levels.max())
-    intensity = np.zeros_like(levels) if maximum == 0 else np.where(counts > 0, .24 + .76 * levels / maximum, 0)
+    intensity = np.zeros_like(levels) if maximum == 0 else np.where(values > 0, .24 + .76 * levels / maximum, 0)
     background = np.array(_BACKGROUND, dtype=np.float32)
     rgb = background + intensity[..., None] * (np.array(color, np.float32) - background)
-    rgba = np.empty((*counts.shape, 4), dtype=np.uint8)
-    rgba[..., :3] = np.rint(rgb).astype(np.uint8)[::-1]
+    encoded = np.rint(rgb).astype(np.uint8)
+    rgba = np.empty((*values.shape, 4), dtype=np.uint8)
+    rgba[..., :3] = encoded if use_lut else encoded[::-1]
     rgba[..., 3] = 255
+    if use_lut:
+        rgba = rgba[counts[::-1]]
     return QImage(rgba.data, rgba.shape[1], rgba.shape[0], rgba.strides[0],
                   QImage.Format.Format_RGBA8888).copy()
 

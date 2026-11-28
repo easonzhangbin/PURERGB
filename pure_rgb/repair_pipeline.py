@@ -22,7 +22,7 @@ def render_repair(request, manifest, source_record, mode, *, directory, on_progr
     return record
 
 
-def preview_repair(request, session, pixels, reference, icc, *, on_progress):
+def preview_repair(request, session, pixels, reference, icc, *, on_progress, checkpoint=None):
     """Repair final display grids once, after all session rendering branches.
 
     Sessions always retain unretouched colour anchors. The displayed result and
@@ -49,6 +49,8 @@ def preview_repair(request, session, pixels, reference, icc, *, on_progress):
     )
     if mapping is not None:
         options["frame_mapping"] = mapping
+    if checkpoint is not None:
+        options["checkpoint"] = checkpoint
     current, provenance = replay_pixels(pixels, icc, plan, **options)
     if same:
         compared = current

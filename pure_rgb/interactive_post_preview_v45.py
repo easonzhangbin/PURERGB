@@ -67,7 +67,6 @@ def render_interactive_post(owner, request, recipe, mode):
     neutral.pop("output_orientation", None)
     neutral = checked_recipe(neutral)
     neutral_request = {**request, "draft_recipe": neutral, "controls": _controls(neutral, mode)}
-    neutral_request.pop("interactive_edge", None)
     # Unsupported Native film/spatial combinations keep the original full-grid
     # fallback. Their settings are never removed to manufacture eligibility.
     baseline = owner.density_preview.try_render(neutral_request, neutral, mode)
@@ -79,30 +78,37 @@ def render_interactive_post(owner, request, recipe, mode):
         return None
     checkpoint()
     step = owner.sample_step
+    quality = getattr(owner, "preview_quality", None) or {}
+    dragging = quality.get("interactive_frame") is True
     owner.density_preview._progress("interactive_post", 0.96, "正在更新交互预览；完整源密度测量保持不变…")
     current, reference, icc = baseline
     current, current_receipt = post_codes(current, document, sample_step=step, collect_ranges=False)
     checkpoint()
-    reference, _ = post_codes(reference, _geometry_document(recipe, mode),
-                              sample_step=step, collect_ranges=False)
-    checkpoint()
     direction = recipe.get("output_orientation")
-    current, reference = orient_codes(current, direction), orient_codes(reference, direction)
     size = exact_output_size(recipe, owner.manifest["source_shape"], owner.manifest["roi"], mode)
     sampled_size = [(value + step - 1) // step for value in size]
-    current, reference = _screen_shape(current, sampled_size), _screen_shape(reference, sampled_size)
+    current = _screen_shape(orient_codes(current, direction), sampled_size)
+    if dragging:
+        reference = current
+    else:
+        reference, _ = post_codes(reference, _geometry_document(recipe, mode),
+                                  sample_step=step, collect_ranges=False)
+        reference = _screen_shape(orient_codes(reference, direction), sampled_size)
     checkpoint()
     owner._validate(request)
     owner.output_size = size
     owner.viewport_result = None
     owner.preview_quality = dict(
-        mode="interactive", approximate=True, label="交互预览 · 100%查看精细效果",
-        full_support_measurement=True, sample_step=step,
+        mode="interactive", approximate=True,
+        label="拖动预览" if dragging else "交互预览 · 100%查看精细效果",
+        full_support_measurement=quality.get("full_support_measurement", True), sample_step=step,
         full_output_size=size, screen_shape=list(current.shape),
         sampling_scope="Spatial positive finishing runs on the screen grid; not an exact saved-image subset",
         full_resolution_and_saved_output_unchanged=True, reference_geometry_synchronized=True,
         post_stages=current_receipt.get("stages", []),
     )
+    if dragging:
+        owner.preview_quality["interactive_frame"] = True
     if owner.density_preview.last_receipt is not None:
         receipt = deepcopy(owner.density_preview.last_receipt)
         receipt.update(color_grid_route=receipt["route"], route="full-support-screen-post-interactive", approximate=True)
