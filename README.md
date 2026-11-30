@@ -18,6 +18,14 @@ Follow one negative from three separate RAW exposures to a finished positive. Th
 
 [中文九图指南](docs/RGB_TRICHROME_GUIDE.zh-CN.md) · [English illustrated guide](docs/RGB_TRICHROME_GUIDE.en.md)
 
+## 配平技术论文 / RGB light balancing research
+
+《科学的RGB灯光配平和负片翻拍流程的研究》公开了片基的线性 RAW 测量、三路偏差计算、PWM 调节与复拍验收。文中列出柯达和 FADGI 的原文依据、实测数据以及可复现的数值核心。
+
+The paper describes linear RAW film-base measurement, per-channel error calculation, PWM adjustment, and repeat-capture validation. It links the Kodak and FADGI sources, measured results, and reproducible numerical implementation.
+
+[阅读全文](docs/research/rgb-film-balance/PAPER.md) · [配平源码与数据 / Source and data](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/tree/v1.0.0) · [论文 PDF / Paper PDF](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/releases/tag/v1.0.0)
+
 ## 工作台与观片台
 
 - **六步工作流。** 顶部依次为「导入归组」「画幅与测量」「转换调色」「修整审核」「观片台」「导出」。半透明磨砂玻璃面板透出底色，明亮的橙红色标示当前步骤和主要操作。照片、调节参数和输出示波器可同时查看。
