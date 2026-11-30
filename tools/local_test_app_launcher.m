@@ -26,10 +26,12 @@ int main(int argc, char **argv) {
     // the interpreter before returning; a pool spanning that call would later
     // release PyObjC objects which can no longer enter Python safely.
     @autoreleasepool {
-        BOOL worker = argc >= 3 && strcmp(argv[1], "-m") == 0 &&
+        BOOL headroomCheck = argc == 3 && strcmp(argv[1], "-m") == 0 &&
+            strcmp(argv[2], "pure_rgb.native_headroom_check") == 0;
+        BOOL worker = headroomCheck || (argc >= 3 && strcmp(argv[1], "-m") == 0 &&
             (strcmp(argv[2], "pure_rgb.workflow_worker") == 0 ||
              strcmp(argv[2], "pure_rgb.live_worker") == 0 ||
-             strcmp(argv[2], "pure_rgb.decode_prewarm") == 0);
+             strcmp(argv[2], "pure_rgb.decode_prewarm") == 0));
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *resources = bundle.resourcePath;
         NSDictionary *config = bundle.infoDictionary;
@@ -48,7 +50,7 @@ int main(int argc, char **argv) {
             // Test automation may keep all preferences and worker caches in a
             // private directory. Normal launches retain the user's workspace.
             const char *testData = getenv("PURE_RGB_TEST_DATA_DIR");
-            if ([config[@"PURE RGB Test Build"] boolValue] && testData && testData[0] == '/') {
+            if ((headroomCheck || [config[@"PURE RGB Test Build"] boolValue]) && testData && testData[0] == '/') {
                 workspace = [NSString stringWithUTF8String:testData];
             }
             deps = [resources stringByAppendingPathComponent:@"Packages"];

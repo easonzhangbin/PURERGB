@@ -2508,7 +2508,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if legacy_highlight:
                 self.headroom_strength.reset_button.setEnabled(True)
             headroom_help = (
-                "在相纸曲线压缩之前利用负片密度保留亮部层次。0% 为常规印相，100% 为完整映射。"
+                "用相纸曲线之前的负片密度展开亮部，沿用当前印相的颜色。0% 为常规印相，100% 为最大找回强度。"
                 if headroom_supported else
                 "分区、扩散或反差遮罩启用时暂不可用。"
             )

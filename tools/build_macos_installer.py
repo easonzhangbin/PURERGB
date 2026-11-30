@@ -58,6 +58,12 @@ def build_installer(app, output):
         subprocess.run(["/usr/bin/ditto", "--norsrc", "--noextattr", app, staged_app], check=True)
         subprocess.run(["/usr/bin/xattr", "-cr", staged_app], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", staged_app], check=True)
+        # Recheck the signed payload just before packaging. Older released apps
+        # predate this diagnostic and use their original packaging path.
+        if (staged_app / "Contents/Resources/Source/pure_rgb/native_headroom_check.py").is_file():
+            check_env = {**os.environ, "PURE_RGB_TEST_DATA_DIR": str(work / "color-check")}
+            subprocess.run([str(staged_app / "Contents/MacOS/PURE RGB"), "-m",
+                            "pure_rgb.native_headroom_check"], env=check_env, check=True)
         metadata = work / "components.plist"
         metadata.write_bytes(plistlib.dumps([dict(
             RootRelativeBundlePath=app.name, BundleIsRelocatable=False,

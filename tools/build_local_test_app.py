@@ -259,6 +259,10 @@ def build(output, *, portable=False, build_number="15", test_build=False, qt_pac
         subprocess.run(["/usr/bin/xattr", "-cr", str(bundle)], check=True)
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(bundle)], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(bundle)], check=True)
+        if portable:
+            check_env = {**os.environ, "PURE_RGB_TEST_DATA_DIR": str(Path(scratch) / "color-check")}
+            subprocess.run([str(executable), "-m", "pure_rgb.native_headroom_check"],
+                           env=check_env, check=True)
         shutil.move(bundle, output)
         subprocess.run(["/usr/bin/xattr", "-cr", str(output)], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(output)], check=True)
