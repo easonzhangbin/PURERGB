@@ -56,7 +56,68 @@ class LabGridSchedule:
         return outputs
 
 
-def schedule_lab_grids(shape, config, context, grids):
+def grid_intersection(grid, bounds):
+    """Clip to requested pixels, preserving the original grid origin."""
+    (x, y, r, b), step = grid
+    x0, y0, x1, y1 = bounds
+    left = x + max(0, (x0 - x + step - 1) // step) * step
+    top = y + max(0, (y0 - y + step - 1) // step) * step
+    right, bottom = min(r, x1), min(b, y1)
+    if left >= right or top >= bottom:
+        return None
+    return ((left, top, right, bottom), step)
+
+
+@dataclass(frozen=True)
+class RemainingLabGrid:
+    """An exact subset already exists. Fill the four surrounding strips on demand."""
+    grid: tuple
+    cached_grid: tuple
+    pixels: np.ndarray
+    strips: tuple
+
+    def render(self, image, processor, context, *, check=None, fused=False):
+        (x, y, r, b), step = self.grid
+        output = np.empty((len(range(y, b, step)), len(range(x, r, step)), 3), dtype=np.float32)
+
+        def paste(grid, pixels):
+            (left, top, _, _), _ = grid
+            row, column = (top - y) // step, (left - x) // step
+            h, w = pixels.shape[:2]
+            output[row:row+h, column:column+w] = pixels
+
+        paste(self.cached_grid, self.pixels)
+        for schedule in self.strips:
+            result, = schedule.render(image, processor, context, check=check, fused=fused)
+            paste(schedule.grids[0], result)
+        return (output,)
+
+
+def shared_tile_capacity():
+    from .output_orientation_cache import cache_budget_bytes
+
+    # The tile passes allocate several float RGB and Lab buffers at once.
+    return max(_TILE_PIXELS, min(_TILE_PIXELS * 4, cache_budget_bytes() // 128))
+
+
+def schedule_remaining_grid(shape, config, context, grid, cached):
+    cached_grid, pixels = cached
+    (x, y, r, b), _ = grid
+    (left, top, right, bottom), _ = cached_grid
+    strips = []
+    for bounds in ((x, y, r, top), (x, top, left, bottom), (right, top, r, bottom), (x, bottom, r, b)):
+        clipped = grid_intersection(grid, bounds)
+        if clipped is not None:
+            schedule = schedule_lab_grids(shape, config, context, (clipped,), tile_pixels=shared_tile_capacity())
+            if schedule is None:
+                return None
+            strips.append(schedule)
+    if sum(s.scheduled_pixels for s in strips) >= shape[0] * shape[1]:
+        return None
+    return RemainingLabGrid(grid, cached_grid, pixels, tuple(strips))
+
+
+def schedule_lab_grids(shape, config, context, grids, *, tile_pixels=None):
     """Plan only profitable tiles with the original scale, phase and support."""
     height, width = shape[:2]
     if context.cache_stages or height * width < _MIN_SOURCE_PIXELS:
@@ -76,7 +137,8 @@ def schedule_lab_grids(shape, config, context, grids):
     # tail can reach a requested pixel through the halo. Try a larger band
     # only when smaller bands overlap enough to make a full pass cheaper.
     source_pixels = height * width
-    for capacity in (_TILE_PIXELS, 2 * _TILE_PIXELS):
+    capacities = (tile_pixels,) if tile_pixels is not None else (_TILE_PIXELS, 2 * _TILE_PIXELS)
+    for capacity in capacities:
         rows = max(1, capacity // tile_width)
         bands = []
         for start in range(top, bottom, rows):

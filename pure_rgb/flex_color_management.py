@@ -84,6 +84,7 @@ def _transform(
     intent,
     chunk_pixels,
     input_shift=0,
+    chunk_executor=None,
 ):
     source = _profile(source_icc, source_sha256, "input-profile")
     target = _profile(output_icc, output_sha256, "output-rgb-profile")
@@ -97,11 +98,16 @@ def _transform(
     output = np.empty_like(pixels)
     flat, destination = pixels.reshape(-1, 3), output.reshape(-1, 3)
     encoded_hash = hashlib.sha256()
-    for offset in range(0, len(flat), chunk_pixels):
-        block = flat[offset : offset + chunk_pixels].reshape(1, -1, 3)
-        if input_shift:
-            block = np.left_shift(block, input_shift)
-        encoded_hash.update(memoryview(block).cast("B"))
+    def blocks():
+        for offset in range(0, len(flat), chunk_pixels):
+            block = flat[offset : offset + chunk_pixels].reshape(1, -1, 3)
+            if input_shift:
+                block = np.left_shift(block, input_shift)
+            encoded_hash.update(memoryview(block).cast("B"))
+            yield offset, block
+
+    def transform_block(item):
+        offset, block = item
         values = imagecodecs.cms_transform(
             block,
             source_icc,
@@ -116,6 +122,15 @@ def _transform(
             raise ValueError("ICC 引擎没有返回约定的 RGB16 数据")
         values = values.reshape(-1, 3)
         destination[offset : offset + len(values)] = values
+
+    if chunk_executor is None:
+        for item in blocks():
+            transform_block(item)
+    else:
+        # Each task writes a disjoint range. Consume the iterator to join the
+        # writes and propagate any CMM error before signing the RGB16 result.
+        for _ in chunk_executor.map(transform_block, blocks()):
+            pass
     receipt = {
         "engine": imagecodecs.cms_version(),
         "intent": intent,
@@ -151,6 +166,7 @@ def rgb16_icc_transform(
     provenance,
     intent=1,
     chunk_pixels=1_048_576,
+    chunk_executor=None,
 ):
     """Transform explicitly profile-encoded RGB16, retaining actual output ICC.
 
@@ -170,6 +186,7 @@ def rgb16_icc_transform(
         provenance=provenance,
         intent=intent,
         chunk_pixels=chunk_pixels,
+        chunk_executor=chunk_executor,
     )
 
 

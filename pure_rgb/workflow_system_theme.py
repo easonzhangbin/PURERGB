@@ -1,4 +1,4 @@
-"""Shared typography and semantic colors for the introduction and About surfaces."""
+"""System typography for the workbench and semantic colors for the About window."""
 
 import sys
 

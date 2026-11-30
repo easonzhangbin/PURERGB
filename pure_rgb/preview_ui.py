@@ -218,6 +218,7 @@ class Canvas(QWidget):
         self._detail_pending = None
         self._detail_current = self._detail_reference = None
         self._detail_roi = None
+        self._detail_provisional = False
         self._detail_step = 1
         self._detail_full_requested = False
         self.detail_timer = QTimer(self)
@@ -265,6 +266,7 @@ class Canvas(QWidget):
         self._detail_full_requested = False
         self._detail_current = self._detail_reference = None
         self._detail_roi = None
+        self._detail_provisional = False
         self.update()
 
     def refresh_detail_comparison(self):
@@ -274,8 +276,11 @@ class Canvas(QWidget):
             if not self.fit_mode or (self.photo_lens and self.photo_lens.active):
                 self._schedule_detail(0)
 
+    def detail_pending(self, request_id):
+        return self._detail_pending is not None and self._detail_pending["request_id"] == request_id
+
     def detail_failed(self, request_id):
-        if self._detail_pending and self._detail_pending["request_id"] == request_id:
+        if self.detail_pending(request_id):
             self._detail_pending = None
 
     def _detail_view(self, *, margin=0, lens=False):
@@ -358,7 +363,7 @@ class Canvas(QWidget):
         # budget; that same accepted quality covers an unchanged viewport.
         visible["sample_step"] = request["sample_step"]
         active = (dict(roi=self._detail_roi, sample_step=self._detail_step)
-                  if self._detail_roi is not None else None)
+                  if self._detail_roi is not None and not self._detail_provisional else None)
         if self._detail_covers(active, visible) or self._detail_covers(self._detail_pending, visible):
             return
         self._detail_serial += 1
@@ -366,7 +371,7 @@ class Canvas(QWidget):
         self._detail_pending = request
         self.detail_requested.emit(deepcopy(request))
 
-    def set_detail_images(self, current, reference, roi, sample_step=1, request_id=None):
+    def set_detail_images(self, current, reference, roi, sample_step=1, request_id=None, *, provisional=False):
         """Place a current-grid tile without replacing or recentering the base."""
         pending = self._detail_pending
         if (not self.detail_enabled or pending is None
@@ -389,7 +394,9 @@ class Canvas(QWidget):
         self._detail_current = QImage(current)
         self._detail_reference = QImage(reference) if reference is not None else None
         self._detail_roi, self._detail_step = list(roi), sample_step
-        self._detail_pending = None
+        self._detail_provisional = provisional
+        if not provisional:
+            self._detail_pending = None
         self.update()
         return True
 

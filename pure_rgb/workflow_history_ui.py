@@ -142,6 +142,11 @@ class EditHistoryUI:
                 and isinstance(watched.parentWidget(), SliderControl)):
             return
         kind = event.type()
+        if (kind == QEvent.Type.FocusOut and self._tone_drag is watched and watched.isSliderDown()
+                and event.reason() not in (Qt.FocusReason.ActiveWindowFocusReason, Qt.FocusReason.PopupFocusReason)):
+            # In-window keyboard focus can move while this slider still owns
+            # the pointer. Its matching release must finish the edit.
+            return
         keys = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
                 Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Home, Qt.Key.Key_End)
         start = ((kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton)

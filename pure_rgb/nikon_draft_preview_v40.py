@@ -210,6 +210,7 @@ class NikonDraftPreview:
                 reference, document, working_icc=icc,
                 source_key=source_key, reference_config=config,
                 experimental_film=recipe.get("experimental_film_controls"),
+                screen_preview=step > 1,
             )
             if other != icc:
                 raise ValueError("Nikon 快速预览工作ICC不一致")

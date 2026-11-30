@@ -225,8 +225,11 @@ def _histogram_image(histogram):
     return image
 
 
-def _images(data):
-    waveform = _density_image(data.waveform, _BRIGHTNESS)
+def _scope_image(mode, data):
+    if mode == "waveform":
+        return _density_image(data.waveform, _BRIGHTNESS)
+    if mode == "histogram":
+        return _histogram_image(data.histogram)
     parade = QImage(770, 256, QImage.Format.Format_RGBA8888)
     parade.fill(QColor(*_BACKGROUND))
     painter = QPainter(parade)
@@ -235,7 +238,7 @@ def _images(data):
             painter.drawImage(channel * 257, 0, _density_image(data.parade[channel], color))
     finally:
         painter.end()
-    return dict(waveform=waveform, parade=parade, histogram=_histogram_image(data.histogram))
+    return parade
 
 
 def _count_label(value):
@@ -248,6 +251,7 @@ class ScopePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._mode = "waveform"
+        self._data = None
         self._images = {}
         self._maximum_count = 0
         self.setMinimumHeight(154)
@@ -259,12 +263,17 @@ class ScopePlot(QWidget):
         return QSize(250, 160)
 
     def set_scope_data(self, data):
-        self._images = {} if data is None else _images(data)
+        self._data = data
+        self._images.clear()
         self._maximum_count = 0 if data is None else int(data.histogram.max())
+        if data is not None:
+            self._images[self._mode] = _scope_image(self._mode, data)
         self.update()
 
     def set_mode(self, mode):
         self._mode = mode
+        if self._data is not None and mode not in self._images:
+            self._images[mode] = _scope_image(mode, self._data)
         self.setAccessibleName(SCOPE_MODES[mode])
         self.setAccessibleDescription(
             "横向为 0 至 100% 输出信号，纵向为对数像素数；显示 RGB 与加权亮度 Y′。"

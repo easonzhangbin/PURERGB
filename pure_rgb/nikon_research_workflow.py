@@ -17,7 +17,7 @@ from threading import Lock
 import numpy as np
 
 from .flex_color_management import _profile, rgb16_icc_transform
-from .nikon_cms_research import evaluate_assumed_codes
+from .nikon_cms_research import evaluate_assumed_codes, screen_band_plan
 from .nikon_resource_probe import probe_resources
 from .tone_study import ICC_SHA256
 
@@ -283,6 +283,7 @@ def render_nikon_research_workflow(
     reference_config,
     source_geometry=None,
     experimental_film=None,
+    screen_preview=False,
 ):
     """Return actual working RGB16/ICC/receipt, or None without work when off.
 
@@ -343,6 +344,7 @@ def render_nikon_research_workflow(
             "Nikon workflow source recipe/config/geometry changed",
         )
 
+    screen_plan = screen_band_plan(pixels, controls["threads"]) if screen_preview and not parameterized else None
     if parameterized:
         from .experimental_film import build_nikon_parameter_result
         from .nikon_parameterized import evaluate_parameterized_codes
@@ -385,6 +387,7 @@ def render_nikon_research_workflow(
             input_hypothesis=controls["input_hypothesis"],
             fixed_strength=controls["fixed_strength"],
             threads=controls["threads"],
+            **({"screen_plan": screen_plan} if screen_plan is not None else {}),
         )
         unchanged_source()
         _require(
@@ -410,6 +413,7 @@ def render_nikon_research_workflow(
         experimental_tag = None
     nikon_receipt = deepcopy(nikon.receipt)
     nikon_receipt_json = _canonical(nikon_receipt)
+    chunk_executor, chunk_pixels = screen_plan or (None, ICC_CHUNK_PIXELS)
     converted = rgb16_icc_transform(
         nikon.pixels,
         nikon.icc,
@@ -419,7 +423,8 @@ def render_nikon_research_workflow(
         input_domain="icc-encoded-rgb16",
         provenance=controls["assumption"],
         intent=1,
-        chunk_pixels=ICC_CHUNK_PIXELS,
+        chunk_pixels=chunk_pixels,
+        chunk_executor=chunk_executor,
     )
     unchanged_source()
     _require(
@@ -460,6 +465,7 @@ def render_nikon_research_workflow(
         "Nikon_output_icc_sha256": NIKON_ICC_SHA256,
         "resources": resources,
     }
+    chunks = (pixels.size // 3 + chunk_pixels - 1) // chunk_pixels
     receipt = {
         "schema": SCHEMA,
         "version": VERSION,
@@ -496,11 +502,8 @@ def render_nikon_research_workflow(
         "working_ICC_conversion": deepcopy(converted.receipt),
         "output_pixels_sha256": output_sha,
         "output_icc_sha256": ICC_SHA256,
-        "Nikon_CMS_evaluate_calls": 1,
-        "ICC_transform_calls": (
-            pixels.shape[0] * pixels.shape[1] + ICC_CHUNK_PIXELS - 1
-        )
-        // ICC_CHUNK_PIXELS,
+        "Nikon_CMS_evaluate_calls": chunks if screen_plan else 1,
+        "ICC_transform_calls": chunks,
         "source_and_recipe_unchanged": True,
         "source_was_quantized_RGB16": True,
         "preclip_float_master_retained": False,

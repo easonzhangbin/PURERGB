@@ -6,7 +6,7 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.6](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.6) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.6.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.7](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.7) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.7.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
 
@@ -31,7 +31,21 @@ Follow one negative from three separate RAW exposures to a finished positive. Th
 | [![建筑样片的分区密度网格与实测数值](docs/images/zonal-density.png)](docs/images/zonal-density.png) | [![独立观片台的灯板、胶片与显示器提示](docs/images/light-table.png)](docs/images/light-table.png) |
 | 切换到实验方式后，可逐格查看密度，点击排除或恢复该区域。 | 将转换后的正像放在灯板上，检查细节或挑选整卷。 |
 
-## 0.2.6 的主要改进 / What's new
+## 0.2.7 的主要改进 / What's new
+
+- **调色响应。** 再次打开已导入的照片时，支持的 NegPy 原生调节可以从小尺寸线性代理先显示变化。同组约 9600 万像素 RAW 的测试中，Nikon CMS 固定强度滑杆一秒内从 13 帧升至 25–26 帧，Flex 适应窗口精化从 9.05 秒缩至 4.75 秒。
+- **PURE RGB · NegPy 模式独有的高光找回。** PURE RGB 根据相纸印相前的负片密度保留亮部纹理，在印相阶段以同一增益调整三个 RGB 通道。本版新增覆盖拖动、松手和 16 位 TIFF 的颜色回归检查。
+- **密度选区。** 误画过小选区时会立即提示并保留上一次选择。受影响的旧项目重开后可恢复有效量区。
+
+Supported Native edits can now draw from a saved linear capture proxy. In a same-RAW comparison, Nikon CMS painted 25–26 distinct frames per one-second fixed-strength drag, up from 13. Flex fit-view refinement took 4.75 seconds, down from 9.05. PURE RGB’s own highlight recovery for its NegPy mode uses pre-paper negative density to retain bright texture. New tests check highlight detail and colour through preview and export. Reopening an affected project recovers its metering region.
+
+[![同一底片的床单高光与中间调。Four prints of the same negative, with the sunlit fabric enlarged.](docs/images/v0.2.7-negpy-highlight-comparison.png)](docs/releases/0.2.7.md)
+
+[![PURE RGB · NegPy 模式独有的高光找回。Exclusive highlight recovery developed by PURE RGB for its NegPy mode, shown at 0%, 50% and 100%.](docs/images/v0.2.7-highlight-color-sweep.png)](docs/releases/0.2.7.md)
+
+[图文更新说明与测试条件 / Illustrated release notes and test conditions](docs/releases/0.2.7.md)
+
+## 0.2.6 的主要改进
 
 - 拖动滑杆时先更新小预览，松手后再补精细画面与已确认的除尘。下一次拖动可打断已过时的预览除尘。
 - 切回色彩引擎或从 100% 回到适应窗口时复用兼容的精确预览。符合尺寸条件的 Retina 视口直接传递 RGB16。
@@ -95,14 +109,14 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ## 安装与启动
 
-**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.6/PURE-RGB-0.2.6-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.7/PURE-RGB-0.2.7-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 ### 从源码运行
 
 需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。
 
 ```bash
-git clone --branch v0.2.6 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch v0.2.7 https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command
@@ -111,7 +125,7 @@ python3 bootstrap.py
 要在 Finder 里启动，可在本机完成上述安装后构建应用。该应用仍使用构建时的源码目录和虚拟环境。
 
 ```bash
-vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.6.app"
+vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.7.app"
 ```
 
 应用在启动后及持续运行期间每 24 小时查询 GitHub 正式发布通道。点击「查看更新」阅读说明并下载安装，也可以在 macOS 的 PURE RGB 菜单中主动检查。

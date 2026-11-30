@@ -8,7 +8,7 @@ from .release import version_description
 from .workflow_border_beam import WorkflowBorderBeam
 from .workflow_branding import header_logo
 from .workflow_glass import observe_appearance
-from .workflow_onboarding_theme import body_font, theme_tokens
+from .workflow_system_theme import body_font, theme_tokens
 from .workflow_support import DONORS
 
 

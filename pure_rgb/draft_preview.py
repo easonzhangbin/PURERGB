@@ -278,6 +278,13 @@ class DraftPreview:
         source_records = self.records + (
             [self.manifest["calibration"]] if self.recipe["flatfield"] else []
         )
+        if self.recipe["flatfield"]:
+            calibration = self.manifest["calibration"]
+            if calibration.get("gain_path") and calibration.get("gain_sha256"):
+                if calibration["gain_path"] != calibration["path"]:
+                    source_records.append(dict(path=calibration["gain_path"], sha256=calibration["gain_sha256"]))
+                elif calibration["gain_sha256"] != calibration["sha256"]:
+                    raise ValueError("平场增益身份与同一路径的来源不一致")
         previous = authenticated_inputs or {}
         for record in source_records:
             path, digest = record["path"], record["sha256"]

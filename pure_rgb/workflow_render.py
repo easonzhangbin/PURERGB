@@ -244,7 +244,7 @@ def _nikon_reference_config(manifest):
 
 def _nikon_research_export(
     processor, config, records, pixels, icc, document, geometry=None,
-    experimental_film=None,
+    experimental_film=None, *, screen_preview=False,
 ):
     from .nikon_research_workflow import render_nikon_research_workflow
 
@@ -257,6 +257,7 @@ def _nikon_research_export(
         reference_config=config.to_dict(),
         source_geometry=geometry,
         experimental_film=experimental_film,
+        screen_preview=screen_preview,
     )
     if result is None:
         raise ValueError("活动 Nikon 研究路由不可收到关闭参数")
@@ -925,6 +926,12 @@ def render(request, *, emit_callback=None, prepared_source=None):
             != request["calibration"]["sha256"]
         ):
             raise ValueError("平场源文件处理期间发生变化")
+        if request.get("auto_import") and not request.get("transient_preview"):
+            from .native_capture_proxy import write_capture_proxy
+
+            digest = write_capture_proxy(out, report, source, processor)
+            if digest:
+                report["native_capture_proxy_sha256"] = digest
         report.update(state="complete", raw_hashes_unchanged=True)
     except BaseException as error:
         report.update(state="failed", error=str(error))

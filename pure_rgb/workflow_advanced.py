@@ -158,7 +158,7 @@ def _nikon_film_specs(recipe):
         ),
         _spec(
             "fixed_strength", "fixed 色调曲线强度",
-            float(doc.get("fixed_strength", 0.0)), 0.0, 1.0, 0.05,
+            float(doc.get("fixed_strength", 0.0)), 0.0, 1.0, 0.01,
         ),
         Control(
             "input_hypothesis", "未绑定输入假设", "实验胶片",

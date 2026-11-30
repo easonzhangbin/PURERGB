@@ -5,9 +5,12 @@ It exists for comparing user-authorized hypotheses and optional pre-CMS fixed
 tone strength. The default fixed strength is zero; no existing mode changes.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import hashlib
 import math
 from numbers import Real
+import os
 
 import numpy as np
 
@@ -131,12 +134,32 @@ def _fixed_origin(table_sha256):
     }
 
 
+@lru_cache(maxsize=3)
+def _screen_pool(workers):
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nikon-screen")
+
+
+def screen_band_plan(pixels, threads):
+    """Use balanced short bands only for display grids; the model's native chunk is 65,536."""
+    count = pixels.size // 3
+    try:
+        budget = int(os.environ.get("RAYON_NUM_THREADS", threads))
+    except ValueError:
+        budget = threads
+    workers = min(4, threads, max(1, budget), (count + 24_575) // 24_576)
+    if workers < 2:
+        return None
+    band = min(65_536, (count + workers - 1) // workers)
+    return _screen_pool(workers), band
+
+
 def evaluate_assumed_codes(
     rgb16,
     *,
     input_hypothesis,
     fixed_strength=0.0,
     threads=1,
+    screen_plan=None,
 ):
     """Run user-authorized cross-domain hypotheses without changing strict APIs."""
     pixels, value = _pixels(rgb16), _strength(fixed_strength)
@@ -151,7 +174,22 @@ def evaluate_assumed_codes(
     model = _model(threads)
     device = _mix(pixels, value, model.fixed_lut)
     device_hash = _hash(device)
-    result = model.evaluate(device)
+    if screen_plan is None:
+        result = model.evaluate(device)
+    else:
+        executor, band = screen_plan
+        flat = device.reshape(-1, 3)
+        result = np.empty(device.shape, np.uint16)
+        output = result.reshape(-1, 3)
+
+        def convert(start):
+            # Each band fits one native chunk and reads the same immutable tables.
+            block = flat[start : start + band]
+            output[start : start + len(block)] = model.evaluate(block)
+
+        for _ in executor.map(convert, range(0, len(flat), band)):
+            pass
+        result.setflags(write=False)
     if _hash(pixels) != before or _hash(device) != device_hash:
         raise ValueError("Nikon研究CMS修改了输入编码")
     fixed_hash = hashlib.sha256(model.fixed_lut.tobytes()).hexdigest()

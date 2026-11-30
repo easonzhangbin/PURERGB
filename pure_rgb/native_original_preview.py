@@ -18,7 +18,7 @@ class _SampleForDisplay(DarkroomEngine):
     """Keep full support through the last source-dependent stage."""
 
     def __init__(self, rectangle, step, stage, preview_cache, *, process=None, finer_key=None,
-                 companion_grid=None, point_print_lab=None, headroom=None):
+                 companion_grid=None, point_print_lab=None, headroom=None, retained_grid=None):
         super().__init__()
         self.rectangle = rectangle
         self.step = step
@@ -32,6 +32,7 @@ class _SampleForDisplay(DarkroomEngine):
         self.finer_key = finer_key
         self.companion_grid = companion_grid
         self.companion = None
+        self.retained_grid = retained_grid
         self.point_print_lab = point_print_lab
         self.lab_schedule = None
         self.print_tile = None
@@ -106,9 +107,39 @@ class _SampleForDisplay(DarkroomEngine):
             meters = self.preview_cache.original_meter_values
             replay = self.meter_process is not None and not context.cache_stages and img is cert.source
             if replay and self.point_print_lab is not None:
-                from .native_lab_scheduling import schedule_lab_grids
+                from .native_lab_scheduling import (
+                    grid_intersection, schedule_lab_grids, schedule_remaining_grid, shared_tile_capacity,
+                )
 
-                self.lab_schedule = schedule_lab_grids(img.shape, self.point_print_lab, context, self._grids())
+                grids = self._grids()
+                self.lab_schedule = schedule_lab_grids(img.shape, self.point_print_lab, context, grids)
+                if self.retained_grid is not None:
+                    partial = schedule_remaining_grid(img.shape, self.point_print_lab, context,
+                                                      grids[0], self.retained_grid)
+                    if partial is not None:
+                        self.lab_schedule = partial
+                        self.companion_grid = None
+                elif self.companion_grid is not None:
+                    # Flex only needs the metering ROI. Harvest a second grid
+                    # for Nikon when its source pixels are already being read.
+                    capacity = shared_tile_capacity()
+                    primary = schedule_lab_grids(img.shape, self.point_print_lab, context, grids[:1], tile_pixels=capacity)
+                    if primary is not None and (
+                        self.lab_schedule is None or primary.scheduled_pixels < self.lab_schedule.scheduled_pixels
+                    ):
+                        self.companion_grid = grid_intersection(grids[1], self.rectangle)
+                        self.lab_schedule = replace(primary, grids=self._grids())
+                        # When Flex already covers much of a row, working across the
+                        # full display row now also avoids two narrow vertical passes.
+                        (x, _, r, _), _ = grids[1]
+                        x0, y0, x1, y1 = self.rectangle
+                        if x1 - x0 >= (r - x) * .55:
+                            strip = grid_intersection(grids[1], (x, y0, r, y1))
+                            if strip is not None:
+                                wider = schedule_lab_grids(img.shape, self.point_print_lab, context,
+                                                           (grids[0], strip), tile_pixels=capacity)
+                                if wider is not None:
+                                    self.companion_grid, self.lab_schedule = strip, wider
             meter = meters.get(identity) if replay else None
             if meter is None:
                 before = context.metrics.copy() if replay else None
@@ -190,7 +221,7 @@ class _SampleForDisplay(DarkroomEngine):
 
 
 def _render_sample(cache, config, export, rectangle, step, stage, *, finer_key=None,
-                   companion_grid=None, headroom=None, print_ev=0.0):
+                   companion_grid=None, retained_grid=None, headroom=None, print_ev=0.0):
     """Keep the display grid in the original SDK working transfer function."""
     from negpy.features.geometry.models import GeometryConfig
 
@@ -218,7 +249,7 @@ def _render_sample(cache, config, export, rectangle, step, stage, *, finer_key=N
         headroom_renderer = NativeHeadroom(headroom)
     engine = _SampleForDisplay(rectangle, step, stage, cache, process=process,
                               finer_key=finer_key, companion_grid=companion_grid,
-                              point_print_lab=point_print_lab, headroom=headroom_renderer)
+                              point_print_lab=point_print_lab, headroom=headroom_renderer, retained_grid=retained_grid)
     original_engine = processor.engine_cpu
     processor.engine_cpu = engine
     try:
@@ -244,13 +275,17 @@ def _render_sample(cache, config, export, rectangle, step, stage, *, finer_key=N
 
         # The alternate-engine caller proves the only active step after
         # Lab is the original working-space transfer function.
-        (a, b, c, d), stride = companion_grid
+        (a, b, c, d), stride = engine.companion_grid
         expected = len(range(b, d, stride)), len(range(a, c, stride)), 3
         if engine.companion.shape != expected:
             raise ValueError("原生相邻引擎预览没有保留约定的源像素网格")
-        encoded = working_oetf_encode(engine.companion)
-        encoded.setflags(write=False)
-        sample["companion"] = {**sample, "encoded": encoded, "base_cache_hit": True}
+        if tuple(companion_grid[0]) != tuple(engine.companion_grid[0]):
+            engine.companion.setflags(write=False)
+            sample["companion"] = {"retained_grid": (engine.companion_grid, engine.companion)}
+        else:
+            encoded = working_oetf_encode(engine.companion)
+            encoded.setflags(write=False)
+            sample["companion"] = {**sample, "encoded": encoded, "base_cache_hit": True}
     return sample
 
 
@@ -296,7 +331,8 @@ def _meter_drag_changes_process(cache, config):
     return any(getattr(config.process, name) != getattr(baseline, name) for name in names)
 
 
-def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge):
+def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge,
+                       *, capture=None, headroom=None, print_ev=0., base_only=False):
     """Run the NegPy meter on a bounded area-resampled source during a meter drag."""
     import negpy_core
     from negpy.domain.interfaces import PipelineContext
@@ -308,9 +344,21 @@ def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, e
     from .output_orientation import orient_codes
 
     checkpoint = preview_checkpoint()
-    source = cache.certificate.source
-    digest = cache.certificate.validate()
-    height, width = source.shape[:2]
+    if capture is None:
+        source = cache.certificate.source
+        digest = cache.certificate.validate()
+        height, width = source.shape[:2]
+        processor = cache.session.processor
+        cam_xyz, camera_wb = processor._cam_xyz_by_path.get(owner.records[0]["path"], (None, None))
+    else:
+        from negpy.services.rendering.image_processor import ImageProcessor
+
+        source, digest = capture.pixels, capture.digest
+        height, width = owner.manifest["source_shape"][:2]
+        if capture.encoder is None:
+            capture.encoder = ImageProcessor(use_gpu=False)
+        processor = capture.encoder
+        cam_xyz, camera_wb = capture.camera
     step = (max(height, width) + edge - 1) // edge
     proxy_height, proxy_width = ((dimension + step - 1) // step for dimension in (height, width))
 
@@ -326,8 +374,9 @@ def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, e
 
     checkpoint()
     retained = cache.native_meter_proxy
-    if step == 1:
+    if source.shape[:2] == (proxy_height, proxy_width):
         proxy = source
+        cache.native_meter_proxy = (digest, step, proxy)
     elif retained is None or retained[:2] != (digest, step):
         with span("native_meter_proxy_source", source_shape=list(source.shape), sample_step=step):
             proxy = negpy_core.resize_area(source, (proxy_width, proxy_height))
@@ -337,32 +386,46 @@ def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, e
     else:
         proxy = retained[2]
 
-    processor = cache.session.processor
-    cam_xyz, camera_wb = processor._cam_xyz_by_path.get(owner.records[0]["path"], (None, None))
     export = native_export_settings(config)
     proxy_config = original_config(replace(config, export=export), roi, proxy.shape)
-    context = PipelineContext(
-        original_size=proxy.shape[:2], scale_factor=render_scale_factor(proxy.shape),
-        process_mode=config.process.process_mode, wants_uv_grid=False, cache_stages=False,
-        cam_xyz=cam_xyz, camera_wb=camera_wb,
-    )
-    with span("native_meter_proxy_render", source_shape=list(proxy.shape)):
-        image = DarkroomEngine().process(proxy, proxy_config, digest, context)
-    checkpoint()
-    if image.shape != proxy.shape:
-        raise ValueError("NegPy 拖动预览的源像素网格发生变化")
-    pixels, icc = _encode_sample(processor, image[y0:y1, x0:x1], export, export.export_color_space)
+    base_key = (calculate_config_hash(proxy_config), tuple(rectangle), step, headroom, print_ev) if capture else None
+    if capture is not None and capture.base_key == base_key and capture.base is not None:
+        pixels, icc = capture.base
+    else:
+        context = PipelineContext(
+            original_size=proxy.shape[:2], scale_factor=render_scale_factor(proxy.shape),
+            process_mode=config.process.process_mode, wants_uv_grid=False, cache_stages=False,
+            cam_xyz=cam_xyz, camera_wb=camera_wb,
+        )
+        with span("native_meter_proxy_render", source_shape=list(proxy.shape)):
+            if headroom is not None or print_ev:
+                from .native_headroom import native_headroom_engine
+
+                with native_headroom_engine(processor, strength=headroom or 0., print_ev=print_ev) as engine:
+                    image = engine.process(proxy, proxy_config, digest, context)
+            else:
+                image = DarkroomEngine().process(proxy, proxy_config, digest, context)
+        checkpoint()
+        if image.shape != proxy.shape:
+            raise ValueError("NegPy 拖动预览的源像素网格发生变化")
+        pixels, icc = _encode_sample(processor, image[y0:y1, x0:x1], export, export.export_color_space)
+        if capture is not None:
+            capture.base_key, capture.base = base_key, (pixels, icc)
+    if base_only:
+        return True
     pixels = orient_codes(pixels, recipe.get("output_orientation"))
     current = owner._finish(pixels, recipe, "native", fit=True)
     current = np.frombuffer(current.tobytes(), dtype=np.uint16).reshape(current.shape)
 
-    cache.certificate.validate()
+    if capture is None:
+        cache.certificate.validate()
     owner._validate(request)
     owner.output_size, owner.sample_step, owner.viewport_result = size, step, None
     owner.reference_label, owner.metering_receipt = "", {}
     owner.preview_quality = dict(
         mode="native-original-meter-proxy", approximate=True, interactive_frame=True,
         label="拖动预览", full_support_measurement=False, sample_step=step, full_output_size=size,
+        **({"linear_capture_proxy": True} if capture is not None else {}),
     )
     return current, current, icc
 
@@ -485,6 +548,7 @@ def _nikon_sample(owner, recipe, session, config, cached, phase, step):
             converted, other, _ = _nikon_research_export(
                 session.processor, config, owner.records, sample, cached["icc"], controls,
                 geometry=dict(full_source_shape=list(session.source.shape), view_roi=phase, sample_step=step),
+                screen_preview=step > 1,
             )
         if other != cached["icc"] or converted.shape != sample.shape:
             raise ValueError("Nikon 预览的输出网格或工作 ICC 不一致")
@@ -494,7 +558,7 @@ def _nikon_sample(owner, recipe, session, config, cached, phase, step):
     return result["pixels"], True
 
 
-def try_original_density_screen(owner, request, recipe, mode):
+def try_original_density_screen(owner, request, recipe, mode, *, capture_only=False, base_only=False):
     """Sample before encoding and CMS. Other output contracts keep the full renderer."""
     nikon = mode == "cool-shared-rgb" and bool(recipe.get("nikon_research_controls"))
     flex = mode == "flex-endpoint" and not any(
@@ -559,9 +623,10 @@ def try_original_density_screen(owner, request, recipe, mode):
     if post_requires_full_grid(recipe.get("post_controls", {}).get(mode)):
         return None
     cache = owner.density_preview
-    if (not locator and cache.certificate is None and mode in owner.manifest["results"]
-            and _anchor_recipe(recipe, mode) == _anchor_recipe(owner.recipe, mode)
-            and _saved_color_valid(owner.manifest, mode)):
+    prefer_saved = (not locator and cache.certificate is None and mode in owner.manifest["results"]
+                    and _anchor_recipe(recipe, mode) == _anchor_recipe(owner.recipe, mode)
+                    and _saved_color_valid(owner.manifest, mode))
+    if prefer_saved and not (mode == "native" and request.get("interactive_edge") and request.get("tone_edit")):
         return None
     shape = owner.manifest["source_shape"]
     roi = recipe["roi"]
@@ -603,9 +668,11 @@ def try_original_density_screen(owner, request, recipe, mode):
         step = max(1, (max(size) + fit_edge - 1) // fit_edge)
     phase = oriented_source_sample_roi(rectangle, direction, step)
     lab = wanted.lab
+    viewport_proxy = (request.get("viewport_proxy") is True and mode == "native" and viewport is not None
+                      and step > 1 and request.get("defer_reference") and not highlight)
     approximate = (
-        (native_tone or engine_proxy or alternate_drag or crop_grid) and stage == "lab"
-        and viewport is None and step > 1
+        (((native_tone or engine_proxy or alternate_drag or crop_grid) and viewport is None) or viewport_proxy)
+        and stage == "lab" and step > 1
         and lab.clahe_strength == lab.glow_amount == lab.halation_strength == 0
         and (lab.sharpen == 0 or lab.sharpen_method == SharpenMethod.USM)
     )
@@ -614,6 +681,30 @@ def try_original_density_screen(owner, request, recipe, mode):
     repair_proxy = (request.get("defer_repair") is True and native_tone and viewport is None
                     and edge is not None and (approximate or stage == "base"))
 
+    if (cache.certificate is None and getattr(owner, "path", None) is not None
+            and native_tone and edge and edge <= _METER_PROXY_MAX_EDGE
+            and viewport is None and not locator and not highlight and not film
+            and (request.get("repair_plan") is None or repair_proxy)):
+        from negpy.domain.models import WorkspaceConfig
+        from .density_preview_v44 import pristine_source_config
+        from .native_capture_proxy import read_capture_proxy
+
+        if cache.cold_capture is None:
+            cache.cold_capture = read_capture_proxy(owner.path.parent, owner.manifest,
+                                                    attested_digest=request.get("capture_sha256"))
+        if cache.cold_capture is not None:
+            doc = owner.manifest.get("native_reference_config") or owner.manifest["native_config"]
+            base = pristine_source_config(WorkspaceConfig.from_flat_dict(deepcopy(doc)))
+            config = native_config(replace(base, exposure=replace(base.exposure, paper_profile=recipe["paper"])),
+                                   controls)
+            drag = _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge,
+                                      capture=cache.cold_capture, headroom=headroom_strength, print_ev=print_ev,
+                                      base_only=base_only)
+            if drag is not None:
+                return drag
+
+    if capture_only or prefer_saved:
+        return None
     with span("native_preview_source"):
         session = cache.prepare_source()
     base = cache.pristine_config
@@ -674,6 +765,8 @@ def try_original_density_screen(owner, request, recipe, mode):
     # are ready. A cached baseline alone would still require full-grid Lab
     # for the reference and give the two sides different neighbourhoods.
     exact = samples.get(key)
+    if exact is None and viewport_proxy:
+        exact = cache.native_transient_samples.get(key)
     if approximate and exact is not None:
         approximate = bool(highlight and not _matching_highlight_reference(exact, highlight))
     if approximate:
@@ -706,10 +799,15 @@ def try_original_density_screen(owner, request, recipe, mode):
         cached = None
     companion = cache.original_companion
     companion_hit = bool(cached is None and not engine_proxy and companion is not None and companion[0] == key)
+    retained_grid = None
     if companion_hit:
         cache.original_companion = None
-        cached = samples[key] = companion[1]
-        event("native_preview_companion_grid_hit", mode=mode, step=native_step)
+        retained_grid = companion[1].get("retained_grid")
+        if retained_grid is None:
+            cached = samples[key] = companion[1]
+            event("native_preview_companion_grid_hit", mode=mode, step=native_step)
+        else:
+            companion_hit = False
     saved_flex_binding = None
     if cached is None and flex and viewport is None and not approximate:
         from .flex_legacy_screen import read_saved_native_fit, saved_native_fit_source
@@ -753,7 +851,7 @@ def try_original_density_screen(owner, request, recipe, mode):
             _render_metal_tone_sample(cache, config, export, native_rect, native_step, finer_key=finer_key)
             if prefer_metal
             else _render_sample(cache, config, export, native_rect, native_step, stage,
-                                finer_key=finer_key, companion_grid=companion_grid,
+                                finer_key=finer_key, companion_grid=companion_grid, retained_grid=retained_grid,
                                 headroom=headroom_strength, print_ev=print_ev)
         )
         companion_sample = cached.pop("companion", None)
@@ -849,6 +947,8 @@ def try_original_density_screen(owner, request, recipe, mode):
             full_support_measurement=True, sample_step=step, full_output_size=size,
             native_tone_backend=cached["tone_backend"],
         )
+        if viewport_proxy:
+            owner.preview_quality["viewport_proxy"] = True
         event("native_preview_tone_backend", backend=cached["tone_backend"], sample_step=step,
               measurement_cache_hit=hit)
     if interactive:

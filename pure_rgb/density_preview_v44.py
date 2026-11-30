@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 
@@ -134,6 +135,17 @@ def _key(value):
                                     separators=(",", ":")).encode()).hexdigest()
 
 
+def pristine_source_config(config):
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG as default
+
+    return replace(
+        config, process=replace(default.process, linear_raw=True, highlight_reconstruction=0),
+        exposure=default.exposure, lab=default.lab, local=default.local,
+        geometry=default.geometry, retouch=default.retouch, finish=default.finish,
+        toning=default.toning, altproc=default.altproc,
+    )
+
+
 class DensityPreviewCache:
     """One authenticated RAW source; a bounded LRU of full-support packets."""
 
@@ -150,6 +162,7 @@ class DensityPreviewCache:
         self.original_companion = None
         self.original_screen_base = None
         self.native_meter_proxy = None
+        self.cold_capture = self.capture_digest = None
         self.native_metal_tone = None
         self.interactive_metal_tone = None
         self.source_prepare_calls = self.measurement_calls = 0
@@ -315,8 +328,6 @@ class DensityPreviewCache:
             self.session = session
         session = self.session
         if self.certificate is None:
-            from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG as default
-
             self._progress("source_authenticate", 0.12, "正在认证完整来源并建立预览缓存…")
             # This session already loaded and validated its source above. Calling
             # _export_source_key here reloads the RAW when a restored flatfield
@@ -335,13 +346,18 @@ class DensityPreviewCache:
                 session.processor._source_cache_value = (session.source, *cached[1:])
             # A decoded source is independent of a former saved density window
             # or Native look. Preserve only capture/import/flat-field settings.
-            self.pristine_config = replace(
-                session.config,
-                process=replace(default.process, linear_raw=True, highlight_reconstruction=0),
-                exposure=default.exposure, lab=default.lab, local=default.local,
-                geometry=default.geometry, retouch=default.retouch,
-                finish=default.finish, toning=default.toning, altproc=default.altproc,
-            )
+            self.pristine_config = pristine_source_config(session.config)
+            # Upgrade existing runs as soon as their exact decoded pixels are resident.
+            # A later process can start editing this photo without restoring the full source.
+            if (isinstance(getattr(self.owner, "path", None), Path)
+                    and not self.owner.manifest.get("native_capture_proxy_sha256")
+                    and self.owner.manifest.get("raw_import_receipt")):
+                from .native_capture_proxy import write_capture_proxy
+
+                self.capture_digest = write_capture_proxy(self.owner.path.parent, self.owner.manifest,
+                                                          session.source, session.processor)
+            if self.cold_capture is not None:
+                self.cold_capture = self.native_meter_proxy = None
         self.certificate.validate()
         from .live_worker import preview_checkpoint
 
@@ -826,6 +842,7 @@ class DensityPreviewCache:
     def close(self):
         self._close_native_metal()
         self.native_meter_proxy = None
+        self.cold_capture = None
         self.entries.clear()
         self.float_samples.clear()
         self.protection_samples.clear()
@@ -860,6 +877,9 @@ class DensityPreviewCache:
     def cache_report(self):
         samples = (*self.samples.values(), *self.engine_proxy_samples.values(),
                    *self.native_transient_samples.values())
+        companion = self.original_companion[1] if self.original_companion else {}
+        companion_bytes = (companion["retained_grid"][1].nbytes if "retained_grid" in companion
+                           else companion["encoded"].nbytes if companion else 0)
         return dict(retained_source_bytes=int(self.session.source.nbytes) if self.certificate else 0,
                     derived_bytes=sum(item["pixels"].nbytes for item in samples
                                       if "pixels" in item)
@@ -868,10 +888,13 @@ class DensityPreviewCache:
                         + sum(item["drag_finish"][1].nbytes for item in samples
                               if "drag_finish" in item)
                         + sum(sample.nbytes for sample, _, _ in self.original_base_samples.values())
-                        + (self.original_companion[1]["encoded"].nbytes if self.original_companion else 0)
+                        + companion_bytes
                         + sum(value.nbytes for metrics, _ in self.original_meter_values.values()
                               for value in metrics.values() if isinstance(value, np.ndarray))
-                        + (self.native_meter_proxy[2].nbytes if self.native_meter_proxy is not None else 0)
+                        + (self.cold_capture.pixels.nbytes if self.cold_capture else 0)
+                        + (self.cold_capture.base[0].nbytes if self.cold_capture and self.cold_capture.base else 0)
+                        + (self.native_meter_proxy[2].nbytes if self.native_meter_proxy is not None
+                           and (not self.cold_capture or self.native_meter_proxy[2] is not self.cold_capture.pixels) else 0)
                         + sum(metal.retained_cpu_bytes for metal in (self.native_metal_tone, self.interactive_metal_tone)
                               if metal is not None)
                         + sum(reference["encoded"].nbytes
@@ -893,6 +916,7 @@ class DensityPreviewCache:
     def clear_derived(self):
         self._close_native_metal()
         self.native_meter_proxy = None
+        self.cold_capture = None
         self.entries.clear()
         self.float_samples.clear()
         self.protection_samples.clear()

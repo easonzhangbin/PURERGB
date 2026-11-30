@@ -165,6 +165,14 @@ def _checked_preview_request(request):
         request["metering_edit"] is not True or mode != "native" or "interactive_edge" not in request
     ):
         raise ValueError("交互测量只适用于原生拖动预览")
+    if "viewport_proxy" in request and (
+        request["viewport_proxy"] is not True or mode != "native" or full_resolution
+        or "draft_recipe" not in request or request.get("defer_reference") is not True
+        or not isinstance(request.get("viewport"), Mapping)
+        or type(request["viewport"].get("sample_step")) is not int or request["viewport"]["sample_step"] <= 1
+        or any(key in request for key in ("interactive_edge", "engine_proxy", "crop_locator"))
+    ):
+        raise ValueError("局部快速预览仅支持缩小显示的原生画面")
     if "engine_proxy" in request and (
         request["engine_proxy"] is not True or "interactive_edge" not in request
         or "metering_edit" in request or "fit_edge" in request
@@ -1180,10 +1188,16 @@ def main():
             if (desktop and not interactive and not (quality or {}).get("approximate")
                     and hasattr(session, "visible_engine_binding")):
                 visible_binding = session.visible_engine_binding(request)
+            capture_binding = None
+            if desktop and not interactive and not request.get("viewport") and isinstance(session, DraftPreview):
+                from .native_capture_proxy import capture_binding_for_display
+
+                capture_binding = capture_binding_for_display(session)
             emit(
                 type="result",
                 token=request["token"],
                 records=records,
+                **({"capture_binding": capture_binding} if capture_binding else {}),
                 **({"crop_source": crop_source_record} if crop_source_record is not None else {}),
                 **({"interactive_frame": True} if interactive else {}),
                 **({"reference_deferred": True} if reference_deferred else {}),

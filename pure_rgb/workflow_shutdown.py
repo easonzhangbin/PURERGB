@@ -38,6 +38,9 @@ def shutdown_window(window):
     window.tone_preview_timer.stop()
     window._recipe_autosave_timer.stop()
     window.preview_scopes.close()
+    capture_feedback = getattr(window, "capture_feedback", None)
+    if capture_feedback is not None:
+        capture_feedback.close()
     import_preview_timer = getattr(window, "import_preview_timer", None)
     if import_preview_timer is not None:
         import_preview_timer.stop()

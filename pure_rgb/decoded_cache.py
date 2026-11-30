@@ -148,7 +148,7 @@ def _report_prewarm_entry(data_path, meta_path):
 
 
 def _drop(data_path, meta_path):
-    for path in (data_path, meta_path):
+    for path in (data_path, meta_path, data_path.with_suffix(".used")):
         try:
             path.unlink(missing_ok=True)
         except OSError:
@@ -187,6 +187,16 @@ def _rebind(processor, meta, source, file_path, params):
     # The key's mtime is a freshness heuristic; content is already proven by
     # the manifest hashes, so the current mtime rebinds without a re-decode.
     fields[1] = mtime
+    if len(key) == 16 and isinstance(key[7], str) and key[7].startswith("|rgb:"):
+        from negpy.features.rgbscan.logic import rgbscan_token
+
+        # The disk key binds all three paths and content hashes. The SDK also
+        # timestamps G/B in its triplet token. Refresh those stat fields only
+        # after verifying the SDK digest of the entire RGB configuration.
+        current = rgbscan_token(params.rgbscan)
+        if not current or current.rsplit(":", 1)[-1] != key[7].rsplit(":", 1)[-1]:
+            raise ValueError("decoded cache RGB triplet differs or is unavailable")
+        fields[7] = current
     cache_value = (source, None, meta["color_space"])
     camera_metadata = tuple(meta["camera_metadata"])
     standard = hasattr(processor, "pure_raw_import_token")
@@ -283,11 +293,18 @@ def restore_source(
         _drop(data_path, meta_path)
         event("decoded_cache_miss", reason="invalid")
         return None
-    for path in (data_path, meta_path):
+    # Prewarm certificates bind the identity of both published files. Track
+    # eviction recency separately so a successful read preserves that identity.
+    usage = data_path.with_suffix(".used")
+    try:
+        os.utime(usage, None, follow_symlinks=False)
+    except FileNotFoundError:
         try:
-            os.utime(path, None)
+            usage.touch(exist_ok=False)
         except OSError:
             pass
+    except OSError:
+        pass
     event("decoded_cache_hit", bytes=int(source.nbytes))
     _report_prewarm_entry(data_path, meta_path)
     return (source, certificate) if frozen else source
@@ -573,6 +590,7 @@ def render_decode_context(request, recipe, anchor, *, frozen=False):
 
 def _evict_overflow(directory, budget):
     entries = {}
+    access_times = {}
     now = time.time()
     for path in directory.iterdir():
         # A killed process cannot run its temporary-file cleanup. Remove only
@@ -591,7 +609,7 @@ def _evict_overflow(directory, budget):
         if (
             path.is_symlink()
             or not path.is_file()
-            or path.suffix not in (".npy", ".pkl")
+            or path.suffix not in (".npy", ".pkl", ".used")
             or len(stem) != 64
             or any(character not in "0123456789abcdef" for character in stem)
         ):
@@ -601,10 +619,21 @@ def _evict_overflow(directory, budget):
         except OSError:
             # Other render processes can evict the same entry concurrently.
             continue
+        if path.suffix == ".used":
+            access_times[stem] = stat.st_mtime_ns
+            continue
         entry = entries.setdefault(stem, {"mtime": stat.st_mtime_ns, "size": 0, "paths": []})
         entry["mtime"] = min(entry["mtime"], stat.st_mtime_ns)
         entry["size"] += stat.st_size
         entry["paths"].append(path)
+    for stem, last_used in access_times.items():
+        marker = directory / (stem + ".used")
+        if stem in entries:
+            entry = entries[stem]
+            entry["mtime"] = max(entry["mtime"], last_used)
+            entry["paths"].append(marker)
+        elif last_used / 1e9 < now - 86400:
+            marker.unlink(missing_ok=True)
     total = sum(entry["size"] for entry in entries.values())
     evicted = 0
     for entry in sorted(entries.values(), key=lambda item: item["mtime"]):
