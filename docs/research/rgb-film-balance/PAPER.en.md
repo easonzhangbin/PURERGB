@@ -21,7 +21,7 @@ Section 3.11 of FADGI's third edition covers negatives from 35 mm through 4 × 5
 | Metric or reference | Definition | Application |
 | --- | --- | --- |
 | Kodak Cineon D-min | Minimum-density scan reference. Conventional 10-bit encoding places it at CV 95. | Film-base reference and printing-density encoding. |
-| FADGI §3.11 grayscale response and neutrality | Tone error and ΔE(a*b*) are evaluated on gray patches. The provisional four-star limit is 1.5 for each. | Evaluate output against an independent reference. |
+| FADGI §3.11 grayscale response and neutrality | Tone error and `ΔE(a*b*)` are evaluated on gray patches. The provisional four-star limit is 1.5 for each. | Evaluate output against an independent reference. |
 | FADGI §3.11 lightness uniformity and registration | The provisional four-star uniformity limit is SD/mean ≤1%. The four-star RGB misregistration limit is ≤0.33 px. | Evaluate spatial brightness variation and channel displacement, respectively. |
 | This study's ≤1% criterion | Largest percentage deviation of the three linear RAW medians in the selected film-base region from their common median. | Validate an exposure-safe film-base measurement once, or three consecutive times at fixed PWM values. |
 
