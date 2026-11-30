@@ -1,16 +1,35 @@
 """Conservative picture-area metering through the existing NegPy detector."""
 
 import math
+from numbers import Integral
 
 
 # Scaling both dimensions by sqrt(0.8) leaves the central 80% of the
 # detected picture area while retaining its aspect ratio (subject to pixels).
 AUTO_PICTURE_AREA_FRACTION = 0.8
 AUTO_PICTURE_INSET = (1.0 - math.sqrt(AUTO_PICTURE_AREA_FRACTION)) / 2.0
+MIN_METERING_SIDE = 16
 
 
 class NoReliablePictureRectangle(ValueError):
     """NegPy could not identify the film box for automatic metering."""
+
+
+def validate_metering_roi(roi, shape=None):
+    """Check half-open metering bounds in the original source pixel grid."""
+    try:
+        x0, y0, x1, y1 = roi
+    except (TypeError, ValueError):
+        raise ValueError("密度选区需要四个源像素坐标") from None
+    if any(isinstance(v, bool) or not isinstance(v, Integral) for v in (x0, y0, x1, y1)):
+        raise ValueError("密度选区需要四个整数源像素坐标")
+    if (not (0 <= x0 < x1 and 0 <= y0 < y1)
+            or (shape is not None and (x1 > shape[1] or y1 > shape[0]))):
+        raise ValueError("请在原图范围内重新框选密度测量区域")
+    width, height = x1 - x0, y1 - y0
+    if min(width, height) < MIN_METERING_SIDE:
+        raise ValueError(f"密度选区只有 {width} × {height} 个源像素，请重新框选至少 "
+                         f"{MIN_METERING_SIDE} × {MIN_METERING_SIDE} 个源像素的区域。")
 
 
 def normalized_box(rect, shape, inset):
@@ -28,7 +47,7 @@ def normalized_box(rect, shape, inset):
     dx = math.ceil((box[2] - box[0]) * inset)
     dy = math.ceil((box[3] - box[1]) * inset)
     inner = (box[0] + dx, box[1] + dy, box[2] - dx, box[3] - dy)
-    if inner[2] - inner[0] < 16 or inner[3] - inner[1] < 16:
+    if min(inner[2] - inner[0], inner[3] - inner[1]) < MIN_METERING_SIDE:
         raise NoReliablePictureRectangle("No reliable picture rectangle; detected region is too small for metering")
     return box, inner
 
@@ -44,7 +63,7 @@ def metering_region_from_frame(bounds, shape):
     dx = math.ceil((x1 - x0) * AUTO_PICTURE_INSET)
     dy = math.ceil((y1 - y0) * AUTO_PICTURE_INSET)
     inner = [x0 + dx, y0 + dy, x1 - dx, y1 - dy]
-    if inner[2] - inner[0] < 16 or inner[3] - inner[1] < 16:
+    if min(inner[2] - inner[0], inner[3] - inner[1]) < MIN_METERING_SIDE:
         raise ValueError("有效画幅太小，无法测量中心区域")
     return inner
 

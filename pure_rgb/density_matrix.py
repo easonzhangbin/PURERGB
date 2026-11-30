@@ -19,7 +19,7 @@ from .engines import (
     flexcolor_research,
 )
 from .native import NEGPY_SHA, encode_experiment, native_export, open_triplet, sha256
-from .picture import detect_picture
+from .picture import detect_picture, validate_metering_roi
 from .cli import inspect_tiff
 from .study import preview
 
@@ -215,14 +215,7 @@ def percentile_window(image, roi):
 def study_region(source, roi=None):
     if roi is None:
         return detect_picture(source)
-    h, w = source.shape[:2]
-    if len(roi) != 4 or any(not isinstance(v, (int, np.integer)) for v in roi):
-        raise ValueError("Explicit study ROI must have four integer pixel coordinates")
-    x0, y0, x1, y1 = roi
-    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
-        raise ValueError("Explicit study ROI lies outside the merged source")
-    if x1 - x0 < 16 or y1 - y0 < 16:
-        raise ValueError("Explicit study ROI is too small")
+    validate_metering_roi(roi, source.shape)
     return {
         "method": "Explicit study ROI supplied by caller",
         "coordinate_space": "EXIF-oriented merged linear source; half-open xyxy",

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from .highlight_workflow import (
 )
 from .preview_data import ROOT
 from .output_orientation import checked_document as checked_output_orientation
+from .picture import validate_metering_roi
 from .workspace import Workspace, checked_recipe, freeze_render_request, source_recipe_identity, write_json
 from .workflow_edit_history import PhotoEditHistory
 
@@ -525,6 +527,47 @@ class WorkflowProject:
             result.pop("density_metering", None)
         return checked_recipe(result)
 
+    def _recover_measurement_roi(self, photo, measurement):
+        """Recover a rectangle an older UI saved before the renderer rejected it."""
+        previous = measurement["roi"]
+        source_shape = photo.get("source_shape")
+        if previous is None:
+            return
+        try:
+            validate_metering_roi(previous, source_shape)
+            return
+        except ValueError:
+            pass
+
+        active = photo["drafts"].get(photo["engine"], photo["base"])
+        source = source_recipe_identity(active)
+        history = set(photo.get("history", ()))
+        candidates = (
+            job["recipe"].get("roi") for job in reversed(self.workspace.data["jobs"])
+            if job["state"] == "complete" and job["id"] in history
+            and self.data["jobs"].get(job["id"], {}).get("photo") == photo["id"]
+            and source_recipe_identity(job["recipe"]) == source
+        )
+        replacement = None
+        for candidate in chain(candidates, (photo.get("analysis_roi"),)):
+            if candidate is None:
+                continue
+            try:
+                validate_metering_roi(candidate, source_shape)
+            except ValueError:
+                continue
+            replacement = list(candidate)
+            break
+        measurement["roi"] = replacement
+        # Drawing a zonal region also stores a matching include shape. Leaving
+        # it behind would still restrict the recovered region to the bad stroke.
+        meters = [(measurement.get(key) or {}).get("metering")
+                  for key in ("density_metering", "spatial_controls")]
+        meters.extend(draft.get("bw_metering") for draft in photo["drafts"].values())
+        for meter in meters:
+            if meter and meter.get("include"):
+                meter["include"] = [shape for shape in meter["include"] if shape_bounds(shape) != previous]
+
     def _shared_measurement(self, photo, *, normalize=False):
         """One source measurement; positive color controls remain per engine."""
         if "measurement" not in photo:
@@ -550,6 +593,8 @@ class WorkflowProject:
                 measurement["spatial_controls"] = deepcopy(spatial)
         if measurement["method"] not in ("negpy", "zonal"):
             raise ValueError("未知密度测量算法")
+        if normalize:
+            self._recover_measurement_roi(photo, measurement)
         document = measurement.get("density_metering") if measurement["method"] == "zonal" else None
         for engine, draft in photo["drafts"].items():
             if normalize:
@@ -1046,6 +1091,8 @@ class WorkflowProject:
         photo = self.photo()
         history = self._edit_history(photo)
         checked = checked_recipe(recipe)
+        if checked["roi"] is not None:
+            validate_metering_roi(checked["roi"], photo.get("source_shape"))
         if checked["raw"] != photo["base"]["raw"]:
             raise ValueError("源文件变化需重新核对导入，不能覆盖已有照片")
         if confirmed_frame and photo.get("frame_detection_uncertain"):
