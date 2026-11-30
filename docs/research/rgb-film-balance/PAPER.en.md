@@ -31,9 +31,7 @@ Table 1. Quantities and applications. FADGI lightness uniformity is measured acr
 
 For lamp channel j, photosite channel i, and film position p, equation (1) describes the linear signal after black-level subtraction. E is the lamp's spectral irradiance at the specified duty cycle and temperature. T is film transmittance, Q combines lens transmission with photosite responsivity, t is shutter duration, and g is gain at fixed ISO. The illumination geometry is held fixed for the same lamp across exposures. The model applies in the linear, unsaturated range.[^emva]
 
-$$
-S_{ij}(p) \propto t\,g\int E_j(\lambda)\,T_p(\lambda)\,Q_i(\lambda)\,d\lambda \tag{1}
-$$
+<p align="center"><img src="figures/equation-1.png" width="560" alt="Equation (1). S_ij(p) is proportional to t g times the integral of E_j(λ) T_p(λ) Q_i(λ) over wavelength λ."></p>
 
 The cyan, magenta, and yellow dyes in color negative film have different absorption bands and also absorb outside those bands. Lighting one channel at a time identifies the source for each RAW exposure and avoids combining the three lamps in a single exposure. The camera still has a Bayer CFA, so photosites of other colors can respond, and the dye absorption bands still overlap. Improved separation under narrowband illumination is a testable hypothesis. The DIASTOR comparison varied both source and sensor, demonstrating differences between complete capture configurations. FIAF describes industrial area-array scanners that hold a film frame stationary while exposing it sequentially under three colors.[^diastor][^fiaf]
 
@@ -69,9 +67,7 @@ The board handles the timing of lamp switching and shutter triggers locally, whi
 
 For each CFA site, black level B and the applicable saturation white level W come from RAW metadata. The integer RAW code q is converted to x. Each exposure is measured using the corresponding primary CFA channel, with both green CFA sites combined for the green exposure. The median of valid x values within the selected region gives the channel reading m. This process uses the original photosites and requires no demosaicing, rendered white balance, or inversion. Exposure checks are evaluated per CFA site type in every RAW. For example, if green photosites clip during the red exposure, the adjustment is applied to the red lamp. The program flags the measurement for review when there are fewer than 64 primary-channel samples, the normalized median is below 0.01, or the relative spread of medians in a 3 × 3 subdivision of the region exceeds 15%.
 
-$$
-x=(q-B)/(W-B), \quad m_0=\operatorname{median}(m_R,m_G,m_B), \quad e=100\max_{i\in\{R,G,B\}}\left|m_i/m_0-1\right| \tag{2}
-$$
+<p align="center"><img src="figures/equation-2.png" width="560" alt="Equation (2). x=(q−B)/(W−B). m₀ is the median of m_R, m_G, and m_B. e is 100 times the largest absolute value of m_i/m₀−1 across R, G, and B."></p>
 
 The median reduces the effect of isolated dust and provides a relative target without requiring an absolute light calibration. The implementation counts normalized signals ≥0.998 as near the upper limit and signals ≥1 as clipped. An exposure is flagged if the 99.9th percentile for any CFA site type reaches 0.998 or more than 0.2% of samples of that type are near the limit. Build 36 uses the confirmed film-base region of interest (ROI) as the exposure-check region for balancing. Full-frame saturation statistics are still recorded for inspection of the retained image area or finished output. If a lamp exposure is flagged within the ROI, the program reduces the corresponding lamp duty by about 20%, keeps the shared shutter speed, and captures a fresh triplet. The flagged readings remain available for diagnosis. Fitting and acceptance use valid new captures.
 
@@ -81,9 +77,7 @@ The three single-color exposures can form a 3 × 3 photosite response matrix. Co
 
 The initial lamp response model uses the local power law in equation (3). Here c is the actual PWM compare value and fitting uses its ratios. The illuminated duty cycle shown in the interface is 100(c+1)/1600, with this conversion handled separately. Until sufficient history is available, the model sets α = 1 and assumes a proportional response. With at least three distinct settings, a span of at least 16 counts, and a ratio of at least 1.08 between highest and lowest settings, the program aggregates median log signals by setting. It fits the slope in log coordinates and constrains it to 0.5–1.5. In leave-one-setting-out validation, the fitted sum of absolute errors must be at most 75% of the proportional model's sum. The mean improvement must also exceed 0.004 log-signal units and twice the estimated variation at the same setting.
 
-$$
-\widehat m_i(c_i')=m_i(c_i)\left(c_i'/c_i\right)^{\alpha_i} \tag{3}
-$$
+<p align="center"><img src="figures/equation-3.png" width="560" alt="Equation (3). Predicted signal after a PWM adjustment: m̂_i(c_i′)=m_i(c_i)×(c_i′/c_i)^(α_i)."></p>
 
 Using the common median as the target, inverting equation (3) gives the candidate center c′ ≈ round[c(m₀/m)^(1/α)]. The program searches combinations of integer settings around proportional and fitted predictions. It limits changes to 80 counts per channel per round, equivalent to 5.0000 percentage points. A candidate is excluded if the higher of the two predicted RAW peaks reaches 0.985. Each candidate is scored by equation (2). The smallest maximum deviation wins, with ties broken by the smallest total adjustment. If increasing a weak channel would exhaust exposure headroom, the solver can lower the common reference and reduce the stronger channels. The predicted response guides setting selection. A fresh triplet after the write determines the next action.
 

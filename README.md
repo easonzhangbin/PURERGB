@@ -24,7 +24,7 @@ Follow one negative from three separate RAW exposures to a finished positive. Th
 
 The paper describes linear RAW film-base measurement, per-channel error calculation, PWM adjustment, and repeat-capture validation. It links the Kodak and FADGI sources, measured results, and reproducible numerical implementation.
 
-[中文论文](docs/research/rgb-film-balance/PAPER.md) · [English paper](docs/research/rgb-film-balance/PAPER.en.md) · [配平源码与数据 / Source and data](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/tree/v1.0.0) · [中英文 PDF / Chinese and English PDFs](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/releases/tag/v1.0.0)
+[中文论文](docs/research/rgb-film-balance/PAPER.md) · [English paper](docs/research/rgb-film-balance/PAPER.en.md) · [配平源码与数据 / Source and data](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/tree/v1.0.1) · [中英文 PDF / Chinese and English PDFs](https://github.com/easonzhangbin/rgb-trichrome-film-digitization/releases/tag/v1.0.1)
 
 ## 工作台与观片台
 
