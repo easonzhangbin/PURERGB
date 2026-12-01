@@ -12,7 +12,7 @@ PURE RGB 是基于 NegPy 0.68.0 开发的胶片数字化工作台。它把同一
 
 ## 导入前准备
 
-Apple 芯片 Mac 可在 GitHub 发行页下载 PKG，双击后跟随安装助手将 PURE RGB 安装到「应用程序」。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按系统提示确认。 [PKG 安装包](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.2/PURE-RGB-0.2.2-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+Apple 芯片 Mac 可在 GitHub 发行页下载 PKG，双击后跟随安装助手将 PURE RGB 安装到「应用程序」。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按系统提示确认。 [最新正式版与 SHA-256 校验](https://github.com/easonzhangbin/PURERGB/releases/latest) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 源码运行时，在项目目录运行 `python3 bootstrap.py` 安装所需依赖，然后运行 `./PURE\ RGB.command` 打开工作台。依赖和可选研究资源的准备方式见 [项目 README](../README.md)。
 
@@ -279,7 +279,7 @@ Hasselblad／Imacon FlexColor 的公开研究资料记录了独立的胶片与�
 | 捐赠 StudioPURE 项目 | 查看项目二维码及捐助者名单，用支付宝自愿支持项目。 |
 | 检查更新 | 立即查询 GitHub 正式发布通道，查看可用版本。 |
 
-应用启动后会在后台检查新版，持续运行时每 24 小时再查一次。出现「查看更新」时，点击进入 GitHub 发布页，阅读本次变化并下载安装包。安装前请保存任务并退出旧版。已有用户升级至 0.2.2 后首次启动，右侧会显示本版主要改进。也可从「设置 → 通用 → 检查更新」主动查询。 [0.2.2 发布页](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.2) · [GitHub Releases](https://github.com/easonzhangbin/PURERGB/releases)
+应用启动后会在后台检查新版，持续运行时每 24 小时再查一次。出现「查看更新」时，点击进入 GitHub 发布页，阅读本次变化并下载安装包。安装前请保存任务并退出旧版。也可从「设置 → 通用 → 检查更新」主动查询。 [最新正式版与 SHA-256 校验](https://github.com/easonzhangbin/PURERGB/releases/latest)
 
 感谢捐助者 **nothing老庄、J3RRYK33PF1T、熊小默、基岩、一笑而过**。[捐赠 StudioPURE 项目](https://github.com/easonzhangbin/PURERGB/blob/main/SUPPORT.md)
 
