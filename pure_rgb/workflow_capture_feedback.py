@@ -6,6 +6,7 @@ from weakref import proxy
 from PyQt6.QtCore import QThreadPool
 
 from .diagnostics import event, span
+from .measurement_method import smart_support_requested, uses_native_endpoints
 from .preview_ui import Work
 
 
@@ -70,7 +71,7 @@ class ColdCaptureFeedback:
                 or self.key != (binding["manifest"], binding["digest"], binding["capture_sha256"])):
             return
         recipe = context["recipe"]
-        if recipe.get("measurement_method") != "negpy":
+        if not uses_native_endpoints(recipe) or smart_support_requested(recipe):
             return
         # The SDK base precedes orientation and the four finishing control groups.
         # Crop, ROI, RAW exposure in native_controls, and native headroom remain dependencies.
@@ -152,7 +153,7 @@ class ColdCaptureFeedback:
         if (self.owner is None or w.live.process is not None or w.display_target is None
                 or w.compare.isChecked() or request.get("engine_proxy")
                 or not w._can_show_tone_frame() or (request.get("repair_plan") and not request.get("defer_repair"))
-                or request["draft_recipe"].get("measurement_method") != "negpy"):
+                or not uses_native_endpoints(request["draft_recipe"]) or smart_support_requested(request["draft_recipe"])):
             return False
         self.wanted_base = None
         if self.active is not None:

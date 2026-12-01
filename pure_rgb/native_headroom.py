@@ -6,6 +6,8 @@ from math import log10
 
 import numpy as np
 
+from .measurement_method import uses_native_endpoints
+
 
 HEADROOM_CONTROL = "exposure.negative_headroom"
 HEADROOM_STRENGTH = "exposure.negative_headroom_strength"
@@ -28,7 +30,7 @@ def native_headroom_strength(recipe):
 
 def native_headroom_supported(recipe):
     values = recipe.get("native_controls", {}).get("values", {})
-    return (recipe.get("measurement_method") == "negpy" and not recipe.get("source_mode")
+    return (uses_native_endpoints(recipe) and not recipe.get("source_mode")
             and not recipe.get("native_spatial_controls") and not recipe.get("density_metering")
             and not any(values.get(key) for key in ("exposure.diffusion", "exposure.contrast_mask_strength")))
 
@@ -39,7 +41,7 @@ def native_headroom_active(recipe):
 
 def native_local_highlight(recipe):
     values = recipe.get("native_controls", {}).get("values", {})
-    if recipe.get("measurement_method") == "negpy" and not recipe.get("source_mode"):
+    if uses_native_endpoints(recipe) and not recipe.get("source_mode"):
         if HEADROOM_STRENGTH in values or native_headroom_active(recipe):
             return None
     return recipe.get("highlight_controls")

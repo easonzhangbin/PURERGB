@@ -35,7 +35,7 @@ def _resolved_recipe(recipe, auto_roi):
 
 
 def _same_metering_source(saved, desired):
-    fields = ("roi", "density", "measurement_method", "density_metering", "bw_metering",
+    fields = ("roi", "density", "measurement_method", "smart_metering", "density_metering", "bw_metering",
               "native_spatial_controls", "native_film")
 
     def process_values(recipe):

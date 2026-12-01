@@ -70,7 +70,9 @@ def render_interactive_post(owner, request, recipe, mode):
     # Unsupported Native film/spatial combinations keep the original full-grid
     # fallback. Their settings are never removed to manufacture eligibility.
     baseline = owner.density_preview.try_render(neutral_request, neutral, mode)
-    if baseline is None and neutral.get("measurement_method") == "negpy":
+    from .measurement_method import uses_native_endpoints
+
+    if baseline is None and uses_native_endpoints(neutral):
         from .native_original_preview import try_original_density_screen
 
         baseline = try_original_density_screen(owner, neutral_request, neutral, mode)

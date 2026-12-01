@@ -238,7 +238,16 @@ class SelectionView(QGraphicsView):
             if box.width() < 30 or box.height() < 16:
                 continue
             label = "排除" if excluded else f"{-sum(median) / 3:.2f}" if median else "—"
-            badge = QRectF(box.center().x() - 15, box.center().y() - 8, 30, 16)
+            sample_count = record.get("diagnostic_sample_count")
+            badge_width, badge_height = 30, 16
+            if sample_count is not None and not excluded:
+                sampled = f"抽样 {sample_count:,} 点"
+                text_width = painter.fontMetrics().horizontalAdvance(sampled) + 8
+                if box.width() >= text_width + 2 and box.height() >= 33:
+                    label += "\n" + sampled
+                    badge_width, badge_height = max(30, text_width), 32
+            badge = QRectF(box.center().x() - badge_width / 2, box.center().y() - badge_height / 2,
+                           badge_width, badge_height)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(13, 16, 18, 150))
             painter.drawRoundedRect(badge, 4, 4)

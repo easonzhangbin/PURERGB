@@ -63,6 +63,7 @@ from .raw_import import create_processor, validate_frozen_import
 EDITING_DOCUMENT_KEYS = (
     "measurement_method",
     "density_metering",
+    "smart_metering",
     "native_controls",
     "native_float_controls",
     "native_spatial_controls",
@@ -107,6 +108,10 @@ def _checked_preview_request(request):
         from .shared_density_metering_v43 import checked_density_metering
 
         checked_density_metering(controls["density_metering"])
+    if "smart_metering" in controls:
+        from .measurement_method import checked_smart_metering
+
+        checked_smart_metering(controls["smart_metering"])
     if "output_orientation" in controls:
         checked_output_orientation(controls["output_orientation"])
     if "native_spatial_controls" in controls:
@@ -346,6 +351,7 @@ class Session:
         self.flex_research_cache = {}
         self.nikon_reference_cache = None
         self.nikon_research_cache = {}
+        self.smart_process_cache = None
         self.shared_measurement_cache = None
         self.shared_measurement_snapshot = self.manifest.get("shared_measurement_snapshot")
         self.shared_measurement_processing = deepcopy(self.manifest.get("shared_measurement_processing"))
@@ -354,6 +360,11 @@ class Session:
              self.shared_measurement_processing, self.manifest.get("density_window")],
             sort_keys=True, allow_nan=False,
         )
+        if self.recipe.get("measurement_method") == "smart_zonal":
+            from .measurement_method import validate_saved_smart_measurement
+
+            if not validate_saved_smart_measurement(self.manifest):
+                raise ValueError("已保存的智能分区密度测量依据无效")
         if self.recipe.get("density_metering"):
             self._check_shared_measurement()
         self.spatial_snapshot = self.manifest.get("native_spatial_snapshot")
@@ -575,9 +586,19 @@ class Session:
         base = dict(self.recipe)
         for key in EDITING_DOCUMENT_KEYS:
             base.pop(key, None)
+        # A saved session can accept a colour-only edit without resending its
+        # authenticated support. An explicit replacement still needs a new anchor.
+        if self.recipe.get("measurement_method") == "smart_zonal" and controls.get(
+            "measurement_method", "smart_zonal"
+        ) == "smart_zonal":
+            base.update(
+                measurement_method="smart_zonal", smart_metering=self.recipe["smart_metering"]
+            )
         recipe = checked_recipe({**base, **controls})
         if recipe.get("measurement_method") != self.recipe.get("measurement_method"):
             raise ValueError("密度测量算法已改变，需要重新创建测量参考")
+        if recipe.get("smart_metering") != self.recipe.get("smart_metering"):
+            raise ValueError("智能分区测量范围已改变，需要重新创建测量参考")
         if recipe.get("density_metering") != self.recipe.get("density_metering"):
             raise ValueError("共享密度支持已改变，需要重新创建测量参考")
         if self.recipe.get("density_metering"):
@@ -643,6 +664,8 @@ class Session:
             spatial_controls = recipe.get("native_spatial_controls")
             spatial_config = spatial_source_key = None
             cache_documents = [document, film, recipe.get("measurement_method")]
+            if recipe.get("smart_metering"):
+                cache_documents.append(recipe["smart_metering"])
             if float_controls:
                 cache_documents.append(float_controls)
             if highlight_controls:
@@ -703,9 +726,21 @@ class Session:
                             film,
                         )
                         config = native_config(config, document)
-                        if recipe.get("measurement_method") == "negpy":
-                            from .measurement_method import original_config
+                        from .measurement_method import original_config, smart_support_requested, uses_native_endpoints
 
+                        if smart_support_requested(recipe):
+                            from dataclasses import replace
+                            from .measurement_method import smart_render_config
+
+                            # A resident session fixes source, ROI and confirmed mask. Creative
+                            # print edits reuse the exact measured negative-process settings.
+                            original_process = config.process
+                            if self.smart_process_cache is None or self.smart_process_cache[0] != original_process:
+                                config, _ = smart_render_config(self.source, config, self.manifest["roi"], recipe)
+                                self.smart_process_cache = original_process, config.process
+                            else:
+                                config = replace(config, process=self.smart_process_cache[1])
+                        elif uses_native_endpoints(recipe):
                             config = original_config(config, self.manifest["roi"], self.source.shape)
                 with span(
                     "preview_native_positive",

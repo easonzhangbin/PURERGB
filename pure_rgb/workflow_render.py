@@ -33,7 +33,9 @@ from .flatfield import attach_calibration
 from .diagnostics import event, span
 from .decoded_cache import ImportDecodeCache, render_decode_context
 from .positive_post import post_codes
-from .film_profiles import native_film_context
+from .film_profiles import checked_film, film_config as apply_film_config, native_film_context
+from .measurement_method import (SMART, original_config, original_window, smart_render_config,
+                                 smart_metering_receipt, uses_native_endpoints)
 from .native import native_export, native_export_settings, open_triplet, sha256
 from .native_headroom import (
     native_headroom_active, native_headroom_engine, native_headroom_strength, native_local_highlight,
@@ -458,15 +460,16 @@ def render(request, *, emit_callback=None, prepared_source=None):
         x0, y0, x1, y1 = roi
         output_roi = output_rectangle(recipe, roi, source.shape)
         emit_event(type="progress", fraction=0.22, message="测量画面内部密度")
-        original_metering = recipe.get("measurement_method") == "negpy"
+        smart = recipe.get("measurement_method") == SMART
+        native_endpoints = uses_native_endpoints(recipe)
         config = replace(
             config, exposure=replace(config.exposure, paper_profile=recipe["paper"])
         )
-        method = "negpy-original" if original_metering else recipe["density"]
+        method = recipe["measurement_method"] if native_endpoints else recipe["density"]
         with span("density_analysis", roi=roi, method=method):
-            if original_metering:
-                from .measurement_method import original_config, original_window
-
+            if smart:
+                frozen, window = smart_render_config(source, config, roi, recipe)
+            elif native_endpoints:
                 frozen = original_config(config, roi, source.shape)
                 window = original_window(source, frozen, roi)
             else:
@@ -478,6 +481,7 @@ def render(request, *, emit_callback=None, prepared_source=None):
                 frozen = replace(
                     config, process=fixed_process(config.process, window, source.shape)
                 )
+        receipt_config, receipt_window = frozen, window
         native_overrides = recipe.get("native_controls")
         float_controls = recipe.get("native_float_controls")
         headroom = native_headroom_active(recipe)
@@ -556,9 +560,20 @@ def render(request, *, emit_callback=None, prepared_source=None):
         highlight_info = None
         headroom_info = None
         with span("native_film_context"):
-            film_config, film_receipt = native_film_context(
-                frozen, source, roi, recipe["density"], recipe.get("native_film")
-            )
+            profile = recipe.get("native_film")
+            if smart and profile and checked_film(profile)["strength"]:
+                # The adjusted measurement below includes both the film matrix and native trims.
+                from negpy.features.exposure.normalization import effective_crosstalk_matrix
+
+                film_config = apply_film_config(frozen, profile)
+                film_receipt = dict(identity=False, profile=checked_film(profile),
+                    scope="Native-only smart density calibration", experimental_reference_changed=False,
+                    effective_matrix=effective_crosstalk_matrix(
+                        film_config.process, film_config.process.process_mode).tolist())
+            else:
+                film_config, film_receipt = native_film_context(
+                    frozen, source, roi, recipe["density"], profile
+                )
         if recipe.get("native_film"):
             report["native_film"] = film_receipt
         if only_mode in (None, "native") and (
@@ -571,15 +586,22 @@ def render(request, *, emit_callback=None, prepared_source=None):
             adjusted = native_config(
                 film_config, native_overrides or {"version": 1, "values": {}}
             )
-            if original_metering:
+            if native_endpoints:
                 adjusted = original_config(adjusted, roi, source.shape)
-                if adjusted.process == frozen.process:
+                if adjusted.process == original_config(frozen, roi, source.shape).process:
                     actual_window = window
+                    adjusted = replace(adjusted, process=frozen.process)
                 else:
                     with span("native_density_reanalysis", roi=roi):
-                        actual_window = original_window(source, adjusted, roi)
+                        if smart:
+                            adjusted, actual_window = smart_render_config(source, adjusted, roi, recipe)
+                        else:
+                            actual_window = original_window(source, adjusted, roi)
+                if smart and not film_receipt["identity"]:
+                    film_receipt["window"] = asdict(actual_window)
                 report["native_metering_window"] = asdict(actual_window)
                 if only_mode == "native":
+                    receipt_config, receipt_window = adjusted, actual_window
                     report["density_window"] = asdict(actual_window)
             if spatial_controls:
                 from .spatial_workflow_v31 import encode_spatial_workflow
@@ -683,7 +705,11 @@ def render(request, *, emit_callback=None, prepared_source=None):
                 if float_controls
                 else "v2: Native film calibration and creative overrides excluded from experimental fitting"
             )
-        if recipe.get("measurement_method") == "negpy" and not any((
+        if smart:
+            with span("smart_density_diagnostics", roi=roi):
+                report["smart_density_processing"] = smart_metering_receipt(
+                    source, roi, recipe, receipt_window, config=receipt_config)
+        if native_endpoints and not any((
             float_controls, highlight_controls, spatial_controls, recipe.get("density_metering"),
         )):
             report["native_print"] = getattr(processor, "pure_native_print", None)

@@ -112,6 +112,7 @@ def checked_recipe(recipe, *, verify_resources=True):
         "roi",
         "density",
         "density_metering",
+        "smart_metering",
         "measurement_method",
         "paper",
         "exposure_ev",
@@ -352,6 +353,10 @@ def checked_recipe(recipe, *, verify_resources=True):
         result["native_film"] = checked_film(result["native_film"])
     else:
         result.pop("native_film", None)
+    if "smart_metering" in result:
+        from .measurement_method import checked_smart_metering
+
+        result["smart_metering"] = checked_smart_metering(result["smart_metering"])
     if "density_metering" in result:
         from .shared_density_metering_v43 import checked_density_metering
 

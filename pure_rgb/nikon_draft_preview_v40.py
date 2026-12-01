@@ -75,6 +75,11 @@ class NikonDraftPreview:
     def eligible(self, recipe):
         """Return false for unsupported producers, rather than guessing neutrality."""
         saved = self.saved_recipe
+        if saved.get("measurement_method") == "smart_zonal":
+            from .draft_preview import _saved_measurement_valid
+
+            if not _saved_measurement_valid(self.manifest):
+                return False
         if (
             self.manifest.get("state") != "complete"
             or saved.get("source_mode") == "bw-single-v1"
@@ -101,6 +106,7 @@ class NikonDraftPreview:
             requested_roi != saved_roi
             or recipe["density"] != saved["density"]
             or recipe.get("measurement_method") != saved.get("measurement_method")
+            or recipe.get("smart_metering") != saved.get("smart_metering")
             or recipe["paper"] != saved["paper"]
             or post_requires_full_grid(recipe.get("post_controls", {}).get(MODE))
         ):

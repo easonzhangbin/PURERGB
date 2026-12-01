@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 from copy import deepcopy
+import math
 
 
 _FALLBACKS = {
@@ -56,7 +57,8 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
     recipe currently shown. A report may describe an older result; those
     boundaries remain explicitly pending rather than being called applied.
     """
-    spatial = recipe.get("native_spatial_controls") or recipe.get("density_metering") or {}
+    smart = recipe.get("measurement_method") == "smart_zonal"
+    spatial = recipe.get("smart_metering") or recipe.get("native_spatial_controls") or recipe.get("density_metering") or {}
     meter = spatial.get("metering") or {}
     automatic = spatial.get("automatic_avoidance")
     receipt = receipt or {}
@@ -84,7 +86,7 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
     for box in meter.get("excluded_rois", []):
         a, b, c, d = box
         add("manual_exclusion", _rectangle([a - padding, b - padding, c + padding, d + padding]),
-            "手工分区排除", "与此范围相交的测量小分区不参与统计。")
+            "手工分区排除", "框内的源像素已指定为排除区域。" if smart else "与此范围相交的测量小分区不参与统计。")
     protected = list(protected_rois)
     if automatic:
         for box in automatic.get("protected_rois", []):
@@ -95,6 +97,10 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
             protected_status = status if box in automatic.get("protected_rois", []) else "待更新"
         else:
             protected_status = "未启用"
+        if smart:
+            add("protected", _rectangle(box), "保护正常区域",
+                "异常提示跳过保护区。手工排除仍按绘制范围执行。", applied=protected_status)
+            continue
         add("protected", _rectangle(box), "自动避让保护区",
             "阻止自动排除触及此处；手工排除仍优先。",
             applied=protected_status)
@@ -116,6 +122,7 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
     for box in applied_boxes:
         if box not in candidates:
             candidates.append(box)
+    impact = _endpoint_impact(report.get("candidate_impact")) if smart and fresh else None
     for box in candidates:
         applied = can_apply and box in applied_boxes
         details = ["检测依据：" + _candidate_reasons(report, box)]
@@ -127,6 +134,9 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
             details.append("回执确认已从密度统计中自动排除相交小分区。")
         else:
             details.append("尚未确认在当前显示结果中自动排除。")
+        if impact is not None:
+            dense, thin = impact
+            details.append(f"若排除全部候选，厚端最多改变 {dense:.3f} D，薄端最多改变 {thin:.3f} D。")
         details.append("候选不代表已判定底片缺陷。")
         add("auto_exclusion" if applied else "auto_candidate", _rectangle(box),
             "自动排除" if applied else "自动避让候选", *details,
@@ -164,9 +174,13 @@ def grid_hover(grid, point):
     status = "已生效" if grid["fresh"] else "待更新"
     if index < len(records):
         stats = records[index]
-        details = [f"有效像素 {stats['supported_pixel_area']:,} / {stats['total_pixel_area']:,}"
-                   f"（{stats['retained_fraction']:.1%}）；有效子区 "
-                   f"{stats['valid_leaf_count']} / {stats['total_leaf_count']}"]
+        supported, total = stats["supported_pixel_area"], stats["total_pixel_area"]
+        fraction = supported / total if total else 0.0
+        coverage = f"有效像素 {supported:,} / {total:,}（{fraction:.1%}）"
+        if "diagnostic_sample_count" in stats:
+            details = [coverage, f"原始合成透射信号 · 抽样 {stats['diagnostic_sample_count']:,} 点"]
+        else:
+            details = [coverage + f"；有效子区 {stats['valid_leaf_count']} / {stats['total_leaf_count']}"]
         median = stats["median_log_rgb"]
         if median is None:
             status = "无有效样本"
@@ -184,6 +198,32 @@ def grid_hover(grid, point):
         if index < len(records):
             result["supported_pixels"] = records[index]["supported_pixel_area"]
     return result
+
+
+def _endpoint_impact(impact):
+    if not isinstance(impact, dict) or impact.get("units") != "optical-density":
+        return None
+    changes = [impact.get(k) for k in ("dense_delta", "thin_delta")]
+    if not all(isinstance(values, (list, tuple)) and len(values) == 3
+               and all(type(v) in (int, float) and math.isfinite(v) for v in values)
+               for values in changes):
+        return None
+    return [max(abs(v) for v in values) for values in changes]
+
+
+def smart_receipt_fields(window):
+    """Small UI summary from the exact measurement used to render this image."""
+    if window.get("provider") not in ("negpy-original", "smart-masked-native-v1"):
+        return {}
+    fields = {"provider": window["provider"]}
+    metadata = window.get("metadata") or {}
+    fraction = metadata.get("retained_fraction")
+    if type(fraction) in (int, float) and math.isfinite(fraction) and 0 <= fraction <= 1:
+        fields["retained_fraction"] = fraction
+    impact = _endpoint_impact(metadata.get("endpoint_impact"))
+    if impact is not None:
+        fields["endpoint_impact_max"] = impact
+    return fields
 
 
 def metering_zone_records(window):

@@ -229,6 +229,11 @@ class FlexDraftPreview:
         from .workspace import source_recipe_identity
 
         saved, manifest = self.owner.recipe, self.owner.manifest
+        if saved.get("measurement_method") == "smart_zonal":
+            from .draft_preview import _saved_measurement_valid
+
+            if not _saved_measurement_valid(manifest):
+                return False
         if (
             not recipe.get("flex_research_controls")
             or recipe.get("source_mode") == "bw-single-v1"
@@ -263,6 +268,7 @@ class FlexDraftPreview:
             list(saved_roi) == list(requested_roi)
             and recipe["density"] == saved["density"]
             and recipe.get("measurement_method") == saved.get("measurement_method")
+            and recipe.get("smart_metering") == saved.get("smart_metering")
             and recipe["paper"] == saved["paper"]
         )
 

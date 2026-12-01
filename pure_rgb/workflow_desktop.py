@@ -67,6 +67,7 @@ from .workflow_border_beam import WorkflowBorderBeam  # noqa: E402
 from .workflow_progress import WorkflowProgressBar  # noqa: E402
 from .workflow_notices import NoticeLabel, center_notice_text  # noqa: E402
 from .workflow_selection import SelectionView  # noqa: E402
+from .measurement_method import uses_native_endpoints
 from .workflow_ui_model import (  # noqa: E402
     ENGINES,
     RESULT_MODES,
@@ -79,6 +80,9 @@ from .workflow_ui_model import (  # noqa: E402
     experimental_repair_block_reason,
     WorkflowProject,
     metering_document,
+    meter_space,
+    set_meter_space,
+    smart_meter_document,
     nikon_controls,
     shape_bounds,
     spatial_document,
@@ -1701,6 +1705,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.measurement_method.setAccessibleName("密度测量算法")
         self.measurement_method.addItem("NegPy 原生测量 · 默认", "negpy")
         self.measurement_method.addItem("分区密度测量 · 实验", "zonal")
+        self.measurement_method.addItem("智能分区测量", "smart_zonal")
         self.measurement_method.currentIndexChanged.connect(self.measurement_method_changed)
         body.addWidget(self.measurement_method)
         self.measurement_method_note = text(
@@ -2230,20 +2235,36 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         recipe = self.project.recipe()
         native = photo["engine"] == "native"
-        spatial = recipe.get("native_spatial_controls", {})
+        spatial = meter_space(recipe)
         receipt = self.project.metering_receipt() if native else {}
         automatic = receipt.get("report", {})
         boxes = automatic.get("candidate_exclusions", [])
         matches = bool(receipt and recipe.get("roi") == receipt.get("roi")
                        and spatial.get("metering") == receipt.get("metering")
                        and spatial.get("automatic_avoidance") == receipt.get("automatic"))
+        smart = recipe.get("measurement_method") == "smart_zonal"
         experimental = recipe.get("measurement_method") == "zonal"
         note = ("实验分区测量：分区与排除支持供各色彩引擎共用。调整后自动更新正像。"
                 if experimental else
                 "NegPy 原生测量：使用原生端点、色彩与辅助测光规则。修改矩形测量区后自动更新正像。")
-        if automatic and experimental:
+        if smart:
+            note = "智能分区测量 · 等待当前设置的测量结果。"
+            if matches and receipt.get("provider") == "negpy-original":
+                note = "智能分区测量 · 完整测量框，已使用 NegPy 原生端点。"
+            elif matches and receipt.get("provider") == "smart-masked-native-v1":
+                note = "智能分区测量 · 已在保留像素上测量。"
+                if receipt.get("retained_fraction") is not None:
+                    note += f" 量区有效面积 {receipt['retained_fraction']:.1%}。"
+                if receipt.get("endpoint_impact_max"):
+                    dense, thin = receipt["endpoint_impact_max"]
+                    note += f" 相比完整测量框，厚端最多改变 {dense:.3f} D，薄端最多改变 {thin:.3f} D。"
+        if automatic and (experimental or smart):
             summary = ("当前测量" if matches else "上次测量") + f"：{len(boxes)} 个候选片段"
-            if automatic.get("application_action") == "suggest":
+            if smart and automatic.get("fallback") == "diagnostic-unavailable":
+                summary = "异常提示未完成，本次密度测量仍然有效。"
+            elif smart and automatic.get("fallback"):
+                summary += "。候选超出策略范围，请逐处核对并手工圈选。"
+            elif automatic.get("application_action") == "suggest":
                 summary += "，仅建议，未自动排除。"
             elif automatic.get("fallback"):
                 summary += "，避让未应用，已保留原支持。"
@@ -2254,9 +2275,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             note += "\n" + summary
         self.meter_note.setText(note)
         self.meter_note.setToolTip("源坐标测量区域：" + str(recipe.get("roi")))
+        can_confirm = experimental and 0 < len(boxes) <= 64
+        if smart:
+            manual = spatial.get("metering", {}).get("excluded_rois", [])
+            remaining = {tuple(box) for box in boxes} - {tuple(box) for box in manual}
+            can_confirm = bool(remaining and len(remaining) + len(manual) <= 64
+                               and automatic.get("application_action") == "suggest" and not automatic.get("fallback"))
         self.confirm_candidates_button.setEnabled(
-            bool(photo["initial_job"]) and native and experimental and not self.tasks.busy
-            and matches and 0 < len(boxes) <= 64
+            bool(photo["initial_job"]) and native and can_confirm and not self.tasks.busy and matches
         )
         self.confirm_candidates_button.set_attention(self.confirm_candidates_button.isEnabled())
 
@@ -2436,11 +2462,16 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.meter_tools.setVisible(native)
             self.meter_tools.setEnabled(ready and not busy)
             self.meter_apply.setEnabled(ready and native and not busy)
-            spatial = recipe.get("native_spatial_controls", {})
+            spatial = meter_space(recipe)
             method = recipe.get("measurement_method", "negpy")
             self.measurement_method.setCurrentIndex(self.measurement_method.findData(method))
             self.measurement_method.setEnabled(ready and native and not busy)
-            experimental = method == "zonal"
+            smart = method == "smart_zonal"
+            experimental = method in ("zonal", "smart_zonal")
+            self.measurement_method.model().item(self.measurement_method.findData("smart_zonal")).setEnabled(not bw)
+            self.avoidance.model().item(self.avoidance.findData("exclude")).setEnabled(not smart)
+            self.meter_grid_reset.setToolTip("恢复 8 × 12 显示分区，并保留手工选区。"
+                                            if smart else "恢复 8 × 12 分区、每区 2 × 2 子块，保留测量范围与排除设置。")
             self.shape_choice.setEnabled(ready and experimental and not busy)
             if not experimental:
                 self.shape_choice.setCurrentIndex(self.shape_choice.findData("rectangle"))
@@ -2454,6 +2485,13 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 if not experimental else
                 "实验分区测量：以区域中位数替代原生统计；网格、排除和异常建议会影响测量结果。"
             )
+            if smart:
+                self.measurement_method_note.setText(
+                    "彩色三路共享智能测量。完整矩形沿用 NegPy 原生端点；手工减区后在保留区域测量。异常候选仅供核对。"
+                )
+                if photo.get("measurement", {}).get("spatial_controls", {}).get("local_masks"):
+                    self.measurement_method_note.setText(self.measurement_method_note.text() +
+                        " 原实验分区的局部调色蒙版已暂存，切回原模式可恢复。")
             if not experimental and photo.get("measurement", {}).get("spatial_controls", {}).get("local_masks"):
                 self.measurement_method_note.setText(
                     "NegPy 原生测量：按矩形区域使用完整原生测光。已有实验局部调色蒙版暂不作用，切回分区实验模式可恢复。"
@@ -2481,6 +2519,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if spatial and "automatic_avoidance" not in spatial:
                 action = "off"
             self.avoidance.setCurrentIndex(self.avoidance.findData(action))
+            self.protect_meter_button.setEnabled(ready and experimental and not busy and (not smart or action != "off"))
+            self.protect_meter_button.setToolTip("异常建议跳过保护区。手工绘制的排除区仍按你的选择执行。" if smart
+                                                else "保护正常区域免于自动避让。")
             self.refresh_metering_status()
             color_values = recipe.get("post_controls", {}).get(RESULT_MODES[engine], {}).get("values", {})
             self.print_kelvin.setVisible(native and not bw)
@@ -2526,7 +2567,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.paper.setVisible(native)
             self.paper_reset.setVisible(native)
             self.paper_label.setVisible(native)
-            headroom_route = native and not bw and recipe.get("measurement_method") == "negpy"
+            headroom_route = native and not bw and uses_native_endpoints(recipe)
             headroom_supported = headroom_route and native_headroom_supported(recipe)
             legacy_highlight = headroom_supported and bool(recipe.get("highlight_controls")) and not headroom_selected(recipe)
             self.headroom_strength.setVisible(headroom_route)
@@ -3653,7 +3694,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                         # the last active settings and source-coordinate masks.
                         photo["suspended_highlight_controls"] = deepcopy(high)
                     strength = desired["highlight_strength"] / 100
-                    if (not bw and recipe.get("measurement_method") == "negpy"
+                    if (not bw and uses_native_endpoints(recipe)
                             and (created or (not enabling and strength > 0
                                               and strength != high["controls"].get("strength")))):
                         high.setdefault("reference_density_offset", 0.45)
@@ -3759,6 +3800,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     raise ValueError("启用分区前，请关闭高级细节参数中的自动颗粒蒙版。")
             measurement = deepcopy(photo["measurement"])
             measurement["method"] = desired
+            if desired == "smart_zonal":
+                if photo["source_mode"] == "bw":
+                    raise ValueError("智能分区测量适用于彩色三色 RAW。")
+                if not measurement.get("smart_metering"):
+                    old = (measurement.get("density_metering") or {}) if recipe.get("measurement_method") == "zonal" else {}
+                    meter = old.get("metering") or metering_document()
+                    measurement["smart_metering"] = smart_meter_document(
+                        meter, "suggest", photo.get("protected_rois", []), old)
             if desired == "zonal" and not measurement.get("density_metering"):
                 spatial = spatial_document(metering_document(),
                     "off" if photo["source_mode"] == "bw" else "suggest",
@@ -3780,8 +3829,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.refresh_photos()
             self.refresh_selection_preview()
             self.schedule_preview()
-            self.status_message("已切换为 NegPy 原生测量，正在更新预览。"
-                                if desired == "negpy" else "已切换为分区实验测量，正在更新预览。")
+            self.status_message(f"已切换为{self.measurement_method.currentText()}，正在更新预览。")
         except Exception as error:
             self.error(error)
             self.sync_controls()
@@ -3797,6 +3845,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             from .measurement_method import native_recipe
 
             return native_recipe(recipe)
+        if self.measurement_method.currentData() == "smart_zonal":
+            document = meter_space(recipe)
+            set_meter_space(recipe, document["metering"], self.avoidance.currentData(), photo["protected_rois"])
+            return recipe
         recipe["measurement_method"] = "zonal"
         previous = recipe.get("native_spatial_controls")
         if previous is None:
@@ -3858,7 +3910,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         try:
             self.project.set_recipe(self.meter_recipe())
             self.sync_controls()
-            if (self.measurement_method.currentData() == "zonal" and not self.meter_grid_hidden
+            if (self.measurement_method.currentData() in ("zonal", "smart_zonal") and not self.meter_grid_hidden
                     and self.geometry_role in (None, "inspect", "meter_grid")):
                 self.begin_selection("meter_grid")
             else:
@@ -3868,14 +3920,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.error(error)
 
     def show_meter_grid(self):
-        if self.measurement_method.currentData() != "zonal":
-            self.status_message("分区网格属于实验测量，请先明确选择「分区密度测量 · 实验」。")
+        if self.measurement_method.currentData() not in ("zonal", "smart_zonal"):
+            self.status_message("请先选择智能分区测量或实验分区测量以查看网格。")
             return
         if self.geometry_role == "meter_grid":
             self.leave_selection()
             return
         self.meter_grid_hidden = False
-        if not self.project.recipe().get("native_spatial_controls"):
+        if not meter_space(self.project.recipe()):
             self.apply_metering()
             return
         self.begin_selection("meter_grid")
@@ -3885,10 +3937,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         try:
             recipe = self.meter_recipe()
-            meter = recipe["native_spatial_controls"]["metering"]
+            meter = meter_space(recipe)["metering"]
             defaults = metering_document()
-            for key in ("zones", "blocks_per_zone"):
-                meter[key] = defaults[key]
+            meter["zones"] = defaults["zones"]
+            if not recipe.get("smart_metering"):
+                meter["blocks_per_zone"] = defaults["blocks_per_zone"]
             self.selection.selected_zone = None
             self.project.set_recipe(recipe, label="复位分区网格")
             self.sync_controls()
@@ -3909,7 +3962,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if not zone or zone.get("bounds") != selected["bounds"]:
             return None
         recipe = self.project.recipe()
-        spatial = recipe["native_spatial_controls"]
+        spatial = meter_space(recipe)
         meter = spatial["metering"]
         shape = dict(type="rectangle", bounds=zone["bounds"])
         manual = shape in meter["exclude"]
@@ -3957,7 +4010,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         zone, shape, manual, automatic = state
         recipe = self.project.recipe()
-        spatial = recipe["native_spatial_controls"]
+        spatial = meter_space(recipe)
         meter = spatial["metering"]
         protections = deepcopy(self.project.photo()["protected_rois"])
         action = spatial.get("automatic_avoidance", {}).get("action", "off")
@@ -3973,7 +4026,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         photo = self.project.photo()
         previous_protections = photo["protected_rois"]
         try:
-            recipe["native_spatial_controls"] = spatial_document(meter, action, protections, spatial)
+            set_meter_space(recipe, meter, action, protections)
             photo["protected_rois"] = protections
             try:
                 self.project.set_recipe(recipe, label="排除密度分区" if exclude else "恢复密度分区")
@@ -4002,7 +4055,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         photo, recipe, role = self.project.photo(), self.project.recipe(), self.geometry_role
         overlays, grid = [], None
         if role in ("include", "exclude", "protect", "inspect", "meter_grid"):
-            spatial = recipe.get("native_spatial_controls", {})
+            spatial = meter_space(recipe)
             meter = spatial.get("metering", {})
             for key, color in (("include", "#62ccdf"), ("exclude", "#ed9b80")):
                 overlays.extend((shape, color) for shape in meter.get(key, []))
@@ -4017,7 +4070,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             applied = automatic.get("automatic_exclusions", [])
             color = "#ed9b80" if applied else "#e7c06e"
             overlays.extend((dict(type="rectangle", bounds=roi), color) for roi in automatic.get("candidate_exclusions", []))
-            if role != "inspect" and recipe.get("measurement_method") == "zonal":
+            if role != "inspect" and recipe.get("measurement_method") in ("zonal", "smart_zonal"):
                 grid = (recipe.get("roi") or photo["analysis_roi"], meter, applied)
             from .metering_hover_v45 import build_metering_hover
 
@@ -4026,8 +4079,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 recipe, receipt,
                 shown.get("recipe") if shown.get("photo") == photo["id"] else None,
                 recipe.get("roi") or photo["analysis_roi"], photo["protected_rois"],
-                show_grid=role != "inspect" and recipe.get("measurement_method") == "zonal",
-                review_grid=role == "meter_grid" and recipe.get("measurement_method") == "zonal",
+                show_grid=role != "inspect" and recipe.get("measurement_method") in ("zonal", "smart_zonal"),
+                review_grid=role == "meter_grid" and recipe.get("measurement_method") in ("zonal", "smart_zonal"),
             ))
             if role == "meter_grid":
                 self.select_meter_zone()
@@ -4115,7 +4168,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     and native_headroom_active(self.project.recipe())):
                 self.status_message("当前 NegPy 高光找回根据整张负片的密度映射。")
                 return
-            if role == "meter_grid" and self.project.recipe().get("measurement_method") != "zonal":
+            if role == "meter_grid" and self.project.recipe().get("measurement_method") not in ("zonal", "smart_zonal"):
                 role = "inspect"
             if not photo["initial_job"] or self.tasks.busy:
                 raise ValueError("请先完成源准备，并等待当前处理结束")
@@ -4138,7 +4191,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if self.refresh_selection_preview():
                 self.canvas_stack.setCurrentWidget(self.selection)
                 self.show_region_exit()
-                self.status_message("格内为 RGB 平均光密度；悬停查看 RGB 分量、范围及有效样本。"
+                self.status_message("格内显示原始合成透射的抽样密度。悬停可查看三路读数、范围和抽样点数。"
+                                    if role == "meter_grid" and self.project.recipe().get("smart_metering") else
+                                    "格内为 RGB 平均光密度；悬停查看 RGB 分量、范围及有效样本。"
                                     if role == "meter_grid" else
                                     "框选需要找回高光的区域。橙色为作用区，青色为参考区，绿色为保护区。"
                                     if role == "highlight_effect" else
@@ -4374,7 +4429,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                         raise ValueError("NegPy 原生测量支持矩形区域；非矩形与排除工具请选实验分区模式。")
                     recipe["roi"] = bounds
                 else:
-                    meter = recipe["native_spatial_controls"]["metering"]
+                    meter = meter_space(recipe)["metering"]
                     if role in ("include", "frame_meter"):
                         recipe["roi"] = bounds
                         meter["include"] = [shape]
@@ -4382,12 +4437,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                         meter["exclude"].append(shape)
                     else:
                         photo["protected_rois"].append(bounds)
-                    recipe["native_spatial_controls"] = spatial_document(
-                        meter,
-                        self.avoidance.currentData(),
-                        photo["protected_rois"],
-                        recipe["native_spatial_controls"],
-                    )
+                    set_meter_space(recipe, meter, self.avoidance.currentData(), photo["protected_rois"])
             else:
                 recipe = self.project.recipe()
                 if role == "crop":
@@ -4449,7 +4499,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if role in ("include", "frame_meter"):
                 self.meter_grid_hidden = False
                 self.finish_selection()
-                if recipe.get("measurement_method") == "zonal":
+                if recipe.get("measurement_method") in ("zonal", "smart_zonal"):
                     self.begin_selection("meter_grid")
                 self.schedule_preview()
                 return
@@ -4476,14 +4526,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         try:
             recipe = self.meter_recipe()
-            meter = recipe["native_spatial_controls"]["metering"]
+            meter = meter_space(recipe)["metering"]
             meter.update(exclude=[], excluded_rois=[])
             self.project.photo()["protected_rois"] = []
-            recipe["native_spatial_controls"] = spatial_document(
-                meter,
-                self.avoidance.currentData(),
-                previous=recipe["native_spatial_controls"],
-            )
+            set_meter_space(recipe, meter, self.avoidance.currentData(), [])
             self.project.set_recipe(recipe)
             self.sync_controls()
             self.refresh_selection_preview()
@@ -4502,7 +4548,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.sync_controls()
             self.refresh_selection_preview()
             self.schedule_preview()
-            self.status_message("候选已加入手工排除草稿，正在更新预览…")
+            self.status_message("已确认候选并加入手工排除，正在更新预览。")
         except Exception as error:
             self.error(error)
 

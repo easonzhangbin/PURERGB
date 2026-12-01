@@ -1,0 +1,135 @@
+from copy import deepcopy
+from dataclasses import asdict, replace
+import json
+
+import numpy as np
+import pytest
+
+from pure_rgb.measurement_method import (
+    checked_method,
+    original_window,
+    smart_metering_receipt,
+    smart_render_config,
+    validate_saved_smart_measurement,
+)
+from pure_rgb.workflow_ui_model import metering_document, smart_meter_document
+from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+
+def example():
+    y, x = np.mgrid[:160, :240]
+    rgb = np.stack((x + y / 3, y + x / 2, x * 0.7 + y * 0.3), axis=-1)
+    source = np.ascontiguousarray(0.08 + 0.8 * rgb / np.max(rgb), dtype=np.float32)
+    return source, (5, 7, 236, 150)
+
+
+def recipe(meter, action="off"):
+    return dict(
+        measurement_method="smart_zonal",
+        smart_metering=smart_meter_document(meter, action, []),
+    )
+
+
+def test_effect_receipt_matches_native_and_the_exact_selected_area():
+    src, roi = example()
+    rect = [117, 17, 220, 110]
+    cfg = DEFAULT_WORKSPACE_CONFIG
+    cfg = replace(
+        cfg,
+        process=replace(cfg.process, white_point_offset=0.03, black_point_offset=0.01),
+    )
+    data = recipe(metering_document(excluded_rois=[rect]))
+    adjusted, masked = smart_render_config(src, cfg, roi, data)
+    native = original_window(src, cfg, roi)
+    from negpy.domain.interfaces import PipelineContext
+    from negpy.features.exposure.processor import NormalizationProcessor
+
+    ctx = PipelineContext(
+        original_size=src.shape[:2],
+        scale_factor=1.0,
+        process_mode=cfg.process.process_mode,
+        cache_stages=False,
+    )
+    NormalizationProcessor(adjusted.process).process(src, ctx)
+    for actual, measured in zip(ctx.metrics["final_bounds"].floors, masked.log_dense):
+        assert actual == pytest.approx(measured, abs=1e-10)
+    impact = masked.metadata["endpoint_impact"]
+    np.testing.assert_allclose(
+        impact["dense_delta"],
+        np.subtract(native.log_dense, masked.log_dense),
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        impact["thin_delta"], np.subtract(native.log_thin, masked.log_thin), atol=1e-7
+    )
+    receipt = smart_metering_receipt(src, roi, data, masked, config=adjusted)
+    records = receipt["metering_window"]["metadata"]["zonal_metering"]["zone_records"]
+    assert sum(r["supported_pixel_area"] for r in records) == (roi[2] - roi[0]) * (
+        roi[3] - roi[1]
+    ) - (rect[2] - rect[0]) * (rect[3] - rect[1])
+    assert records[0]["source_xyxy"][:2] == list(roi[:2])
+    manifest = dict(
+        recipe=data,
+        roi=roi,
+        smart_density_processing=receipt,
+        density_window=asdict(masked),
+    )
+    assert validate_saved_smart_measurement(manifest)
+    assert validate_saved_smart_measurement(json.loads(json.dumps(manifest)))
+    forged = deepcopy(manifest)
+    forged["recipe"]["smart_metering"]["metering"]["excluded_rois"] = []
+    assert not validate_saved_smart_measurement(forged)
+    forged = deepcopy(manifest)
+    forged["density_window"]["log_thin"] = [1.0, 1.0, 1.0]
+    assert not validate_saved_smart_measurement(forged)
+
+
+def test_candidate_trial_is_joint_and_advisory(monkeypatch):
+    from pure_rgb import smart_metering_report
+
+    src, roi = example()
+    cfg = DEFAULT_WORKSPACE_CONFIG
+    initial = recipe(metering_document(), "suggest")
+    before = deepcopy(initial)
+    boxes = [[120, 15, 190, 87], [190, 15, 215, 87]]
+    monkeypatch.setattr(
+        smart_metering_report,
+        "_suggestions",
+        lambda *args: dict(
+            candidate_exclusions=deepcopy(boxes),
+            automatic_exclusions=[],
+            application_action="suggest",
+        ),
+    )
+    adjusted, window = smart_render_config(src, cfg, roi, initial)
+    report = smart_metering_receipt(src, roi, initial, window, config=adjusted)
+    assert (
+        initial == before and report["metering_window"]["provider"] == "negpy-original"
+    )
+    assert report["automatic_avoidance"]["automatic_exclusions"] == []
+    impact = report["automatic_avoidance"]["candidate_impact"]
+    assert report["automatic_avoidance"]["candidate_exclusions"] == boxes
+    _, confirmed = smart_render_config(
+        src, cfg, roi, recipe(metering_document(excluded_rois=boxes))
+    )
+    np.testing.assert_allclose(
+        impact["dense_delta"], np.subtract(window.log_dense, confirmed.log_dense)
+    )
+    np.testing.assert_allclose(
+        impact["thin_delta"], np.subtract(window.log_thin, confirmed.log_thin)
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("measurement_method", "zonal"),
+        ("native_spatial_controls", {"enabled": True}),
+        ("density", "percentile"),
+    ],
+)
+def test_no_ambiguous_smart_recipes(field, value):
+    data = recipe(metering_document())
+    data[field] = value
+    with pytest.raises(ValueError):
+        checked_method(data)

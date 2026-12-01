@@ -159,6 +159,8 @@ class DensityPreviewCache:
         self.original_base_samples = OrderedDict()
         self.original_meter_values = OrderedDict()
         self.original_highlight_measurements = OrderedDict()
+        self.smart_measurements = OrderedDict()
+        self.smart_reviews = OrderedDict()
         self.original_companion = None
         self.original_screen_base = None
         self.native_meter_proxy = None
@@ -363,6 +365,54 @@ class DensityPreviewCache:
 
         self.certificate.checkpoint = preview_checkpoint()
         return self.session
+
+    def smart_render_config(self, config, roi, recipe):
+        """Measure the resident full source once per support and upstream process."""
+        from .measurement_method import smart_render_config
+
+        meter = recipe["smart_metering"]["metering"]
+        support = {name: meter.get(name) for name in ("include", "exclude", "excluded_rois", "padding", "min_area_fraction")}
+        key = self.certificate.sha256, tuple(roi), config.process, _key(support)
+        entry = self.smart_measurements.get(key)
+        if entry is None:
+            measured, window = smart_render_config(self.certificate.source, config, roi, recipe)
+            entry = self.smart_measurements[key] = measured.process, window
+            while len(self.smart_measurements) > 4:
+                self.smart_measurements.popitem(last=False)
+        else:
+            self.smart_measurements.move_to_end(key)
+        return replace(config, process=entry[0]), entry[1]
+
+    def smart_review_receipt(self, recipe, roi, bounds, window, config, *, interactive):
+        """Compute advisory overlays on a settled frame, once per matching analysis."""
+        from .density_matrix import DensityWindow
+        from .engines import Analysis
+        from .measurement_method import smart_metering_receipt
+        from .metering_hover_v45 import metering_zone_records, smart_receipt_fields
+
+        document = recipe.get("smart_metering") or {}
+        dense, thin = tuple(bounds["log_dense"]), tuple(bounds["log_thin"])
+        key = self.certificate.sha256, tuple(roi), _key(document), config.process, dense, thin
+        if key in self.smart_reviews:
+            self.smart_reviews.move_to_end(key)
+            return self.smart_reviews[key]
+        if interactive:
+            return {}
+        if window is None:
+            # The sampled engine already recorded the actual full-ROI SDK bounds.
+            analysis = Analysis(tuple(np.power(10., dense)), tuple(np.power(10., thin)), tuple(roi), None)
+            window = DensityWindow("negpy-original", analysis, dense, thin, {})
+        processing = smart_metering_receipt(self.certificate.source, roi, recipe, window, config=config)
+        measured = processing["metering_window"]
+        zones = metering_zone_records(measured)
+        receipt = dict(**smart_receipt_fields(measured), roi=list(roi), metering=document.get("metering"), automatic=document.get("automatic_avoidance"),
+                       report=processing.get("automatic_avoidance") or {})
+        if zones:
+            receipt["zones"] = zones
+        self.smart_reviews[key] = receipt
+        while len(self.smart_reviews) > 4:
+            self.smart_reviews.popitem(last=False)
+        return receipt
 
     def _entry(self, recipe, mode):
         from .professional_controls import native_config
@@ -676,6 +726,7 @@ class DensityPreviewCache:
         from .output_orientation import orient_codes
 
         if (request.get("full_resolution") or recipe.get("source_mode")
+                or recipe.get("measurement_method") == "smart_zonal"
                 or recipe["density"] != "negpy"
                 or post_requires_full_grid(recipe.get("post_controls", {}).get(mode))
                 or (mode == "native" and not recipe.get("native_spatial_controls"))
@@ -856,6 +907,8 @@ class DensityPreviewCache:
         self.original_base_samples.clear()
         self.original_meter_values.clear()
         self.original_highlight_measurements.clear()
+        self.smart_measurements.clear()
+        self.smart_reviews.clear()
         self.original_companion = None
         self.references.clear()
         if self.session is not None and self.session.processor is not None:

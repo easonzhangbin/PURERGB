@@ -10,6 +10,16 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
 
+## 智能分区密度测量 / Smart zonal density metering
+
+在「画幅与测量」中选择「智能分区测量」，可以逐格查看负片密度，先试算一起排除候选区域会怎样改变亮部和暗部的密度端点，再决定是否采用。保留完整矩形时使用 NegPy 原生端点。在睁眼猫的三张 RAW 上，旧分区将成片亮度中位数推至 20.00%，智能分区与原生测量均为 8.93%。
+
+Choose **Smart zonal density metering** to inspect local densities and see how excluding the group of proposed regions would shift the dense and thin ends of the negative. With the full measurement rectangle selected, the mode uses NegPy’s original endpoints. On the cat frame below, median output luminance was 20.00% with the legacy grid and 8.93% with both smart and original metering.
+
+![同一组 RAW 的旧分区、智能分区与 NegPy 原生输出。Three renders of the same cat frame, from legacy zonal, smart zonal and original metering.](docs/images/smart-zonal-density-cat.jpg)
+
+本功能可从 `main` 分支运行，当前 PKG 为 0.2.7。This feature is available from source on `main`. The current installer is version 0.2.7. [算法、修复与验证 / Algorithm, fixes and validation](docs/releases/smart-zonal-metering.md)
+
 ## RGB 分色翻拍图解 / Illustrated trichrome guide
 
 九张图展示同一格负片的三路 RAW、片基配平、原始 RAW 曝光余量和正像转换。用实拍说明**橙框决定调哪一路灯，蓝框决定三路要不要一起改快门**。图解附有柯达原厂手册和 DIASTOR 研究的原文链接。
@@ -121,10 +131,10 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ### 从源码运行
 
-需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。
+需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得包含智能分区测量的开发版。如需复现 0.2.7 安装包，请将分支名 `main` 换为标签 `v0.2.7`。
 
 ```bash
-git clone --branch v0.2.7 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch main https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command

@@ -15,7 +15,8 @@ from .native_headroom import HEADROOM_CONTROL, HEADROOM_STRENGTH
 from .positive_float import FLOAT_SPECS
 from .positive_post import POST_SPECS
 from .native_spatial_v30 import LAB_FIELDS
-from .workflow_ui_model import RESULT_MODES
+from .measurement_method import uses_native_endpoints
+from .workflow_ui_model import RESULT_MODES, meter_space
 from .workspace import checked_recipe
 from .native_metering_controls import RANGE_FIELDS, native_to_slider, slider_to_native
 
@@ -45,7 +46,12 @@ def _density_specs(recipe):
         _spec("padding", "矩形排除区扩边（源像素）", 0, 0, 4096, 1),
         _spec("min_area_fraction", "最小有效面积比例", 0.25, 0.01, 1),
     ]
-    if recipe["native_spatial_controls"].get("automatic_avoidance"):
+    if recipe.get("smart_metering"):
+        # These endpoints have their own NegPy sampling scale; only rows and
+        # columns describe the diagnostic overlay. Padding applies to saved boxes.
+        result = [spec for spec in result if not spec.key.startswith("blocks_")
+                  and (spec.key != "padding" or recipe["smart_metering"]["metering"]["excluded_rois"])]
+    if meter_space(recipe).get("automatic_avoidance") and not recipe.get("smart_metering"):
         result.append(_spec("max_fraction", "异常候选面积上限", 0.12, 0.01, 0.2))
     return tuple(result)
 
@@ -178,7 +184,7 @@ def advanced_groups(recipe, engine, bw, stage):
     native = engine == "native"
     spatial = bool(recipe.get("native_spatial_controls"))
     if stage == 2:
-        if native and not bw and recipe.get("measurement_method") == "negpy":
+        if native and not bw and uses_native_endpoints(recipe):
             groups.append(_group(
                 "native_metering", "NegPy 原生测量参数",
                 "与 NegPy 相同的白点、黑点及范围测量参数。截断使用 NegPy 的 −100 至 100 标尺；负值更温和，复位恢复原生默认值。",
@@ -186,12 +192,14 @@ def advanced_groups(recipe, engine, bw, stage):
                       if s.key in RANGE_FIELDS else s
                       for s in NATIVE_SPECS if s.group == "原生密度测量"),
             ))
-        if native and spatial:
+        if native and (spatial or recipe.get("smart_metering")):
             groups.append(
                 _group(
                     "density",
                     "分区测量高级参数",
-                    "改变后需应用测量。分区与子块总数最多65536；面积上限只控制候选／避让范围。",
+                    ("行列数控制画布上的抽样读数；最小有效面积用于检查手动选区。"
+                     if recipe.get("smart_metering") else
+                     "改变后需应用测量。分区与子块总数最多65536；面积上限只控制候选／避让范围。"),
                     _density_specs(recipe),
                 )
             )
@@ -284,7 +292,7 @@ def advanced_groups(recipe, engine, bw, stage):
                 ),
             )
         )
-        if native and (bw or recipe.get("measurement_method") != "negpy") and recipe.get("highlight_controls"):
+        if native and (bw or not uses_native_endpoints(recipe)) and recipe.get("highlight_controls"):
             from .highlight_reference_guarded import DEFAULTS
 
             specs = [
@@ -442,7 +450,7 @@ def advanced_values(recipe, group_key):
     if group is None:
         raise ValueError("此高级参数组不适用于当前配方")
     if group_key == "density":
-        spatial = recipe["native_spatial_controls"]
+        spatial = meter_space(recipe)
         meter = spatial["metering"]
         values = {
             "zones_rows": meter["zones"][0],
@@ -559,20 +567,19 @@ def apply_advanced(recipe, engine, bw, changes):
         ]
         if key == "density":
             effective = {s.key: values.get(s.key, s.default) for s in group.specs}
-            spatial = result["native_spatial_controls"]
+            spatial = meter_space(result)
             meter = spatial["metering"]
             meter.update(
                 zones=[
                     _integer(effective["zones_rows"]),
                     _integer(effective["zones_columns"]),
                 ],
-                blocks_per_zone=[
-                    _integer(effective["blocks_rows"]),
-                    _integer(effective["blocks_columns"]),
-                ],
-                padding=_integer(effective["padding"]),
                 min_area_fraction=effective["min_area_fraction"],
             )
+            if "blocks_rows" in effective:
+                meter["blocks_per_zone"] = [_integer(effective["blocks_rows"]), _integer(effective["blocks_columns"])]
+            if "padding" in effective:
+                meter["padding"] = _integer(effective["padding"])
             if "max_fraction" in effective:
                 spatial["automatic_avoidance"]["max_fraction"] = effective[
                     "max_fraction"

@@ -266,6 +266,31 @@ def spatial_document(meter, action="suggest", protected_rois=(), previous=None):
     return checked_spatial_controls(result)
 
 
+def meter_space(recipe):
+    """Return the active source-coordinate measuring document for UI editing."""
+    field = "smart_metering" if recipe.get("measurement_method") == "smart_zonal" else "native_spatial_controls"
+    return recipe.get(field, {})
+
+
+def smart_meter_document(meter, action, protections, previous=None):
+    if action not in ("suggest", "off"):
+        raise ValueError("智能分区测量只提供异常建议，请手工指定排除区域。")
+    # Reuse the same validated geometry and source-context policy as the existing tools.
+    previous_policy = (previous or {}).get("automatic_avoidance")
+    template = dict(version=1, enabled=True, lab={}, local_masks=[])
+    if previous_policy:
+        template["automatic_avoidance"] = previous_policy
+    spatial = spatial_document(meter, action, protections, template)
+    return {k: spatial[k] for k in ("version", "metering", "automatic_avoidance") if k in spatial}
+
+
+def set_meter_space(recipe, meter, action, protections):
+    if recipe.get("measurement_method") == "smart_zonal":
+        recipe["smart_metering"] = smart_meter_document(meter, action, protections, meter_space(recipe))
+    else:
+        recipe["native_spatial_controls"] = spatial_document(meter, action, protections, meter_space(recipe))
+
+
 def shape_bounds(shape):
     if shape["type"] == "polygon":
         xs, ys = zip(*shape["points"])
@@ -473,6 +498,9 @@ class WorkflowProject:
         ))
         result = dict(version=1, roi=deepcopy(recipe.get("roi")), density="negpy",
                       method=recipe.get("measurement_method", "zonal" if keep_legacy else "negpy"))
+        smart = recipe.get("smart_metering") or (previous or {}).get("smart_metering")
+        if smart:
+            result["smart_metering"] = deepcopy(smart)
         if engine == "native":
             spatial = recipe.get("native_spatial_controls")
             if spatial:
@@ -497,7 +525,10 @@ class WorkflowProject:
         from .measurement_method import native_recipe
 
         method = measurement.get("method", "negpy")
-        result = native_recipe(recipe) if method == "negpy" else deepcopy(recipe)
+        result = native_recipe(recipe) if method in ("negpy", "smart_zonal") else deepcopy(recipe)
+        result.pop("smart_metering", None)
+        if method == "smart_zonal":
+            result["smart_metering"] = deepcopy(measurement["smart_metering"])
         result["measurement_method"] = method
         result.update(roi=deepcopy(measurement["roi"]), density="negpy")
         document = measurement.get("density_metering") if method == "zonal" else None
@@ -580,7 +611,7 @@ class WorkflowProject:
         measurement = photo["measurement"]
         if (type(measurement) is not dict or type(measurement.get("version")) is not int
                 or measurement["version"] != 1
-                or set(measurement) - {"version", "roi", "density", "density_metering", "method", "spatial_controls"}
+                or set(measurement) - {"version", "roi", "density", "density_metering", "method", "spatial_controls", "smart_metering"}
                 or measurement.get("density") != "negpy" or "roi" not in measurement):
             raise ValueError("未知照片前置测量配置")
         if "method" not in measurement:
@@ -591,8 +622,10 @@ class WorkflowProject:
             measurement["method"] = "zonal" if spatial.get("local_masks") else "negpy"
             if spatial and "spatial_controls" not in measurement:
                 measurement["spatial_controls"] = deepcopy(spatial)
-        if measurement["method"] not in ("negpy", "zonal"):
+        if measurement["method"] not in ("negpy", "zonal", "smart_zonal"):
             raise ValueError("未知密度测量算法")
+        if measurement["method"] == "smart_zonal" and not measurement.get("smart_metering"):
+            raise ValueError("智能分区测量缺少选区设置")
         if normalize:
             self._recover_measurement_roi(photo, measurement)
         document = measurement.get("density_metering") if measurement["method"] == "zonal" else None
@@ -608,7 +641,8 @@ class WorkflowProject:
                                and spatial.get("automatic_avoidance") == document.get("automatic_avoidance"))
             else:
                 matches = draft.get("density_metering") == document
-            if (not matches or draft.get("roi") != measurement["roi"]
+            smart = measurement.get("smart_metering") if measurement["method"] == "smart_zonal" else None
+            if (not matches or draft.get("smart_metering") != smart or draft.get("roi") != measurement["roi"]
                     or draft.get("density") != "negpy"
                     or draft.get("measurement_method") != measurement["method"]):
                 photo["drafts"][engine] = self._with_measurement(draft, engine, measurement)
@@ -1538,17 +1572,20 @@ class WorkflowProject:
             saved_recipe["roi"] = manifest.get("roi")
         if _metering_recipe_identity(saved_recipe) != _metering_recipe_identity(current):
             return {}
-        spatial = saved_recipe.get("native_spatial_controls", {})
-        from .metering_hover_v45 import metering_zone_records
+        spatial = meter_space(saved_recipe)
+        from .metering_hover_v45 import metering_zone_records, smart_receipt_fields
 
-        processing = manifest.get("native_spatial_processing", {})
+        processing = manifest.get("smart_density_processing" if saved_recipe.get("smart_metering")
+                                  else "native_spatial_processing", {})
         reference_roi = processing.get("highlight_reference_roi")
-        zones = metering_zone_records(processing.get("metering_window") or {})
+        window = processing.get("metering_window") or {}
+        zones = metering_zone_records(window)
         return dict(
             roi=manifest["roi"],
             metering=spatial.get("metering"),
             automatic=spatial.get("automatic_avoidance"),
             report=processing.get("automatic_avoidance") or {},
+            **(smart_receipt_fields(window) if saved_recipe.get("smart_metering") else {}),
             **({"zones": zones} if zones else {}),
             **({"highlight_reference_roi": reference_roi}
                if reference_roi else {}),
@@ -1559,7 +1596,7 @@ class WorkflowProject:
         if (self.photo()["engine"] != "native"
                 or _metering_recipe_identity(recipe) != _metering_recipe_identity(self.recipe())):
             return
-        spatial = recipe.get("native_spatial_controls", {})
+        spatial = meter_space(recipe)
         if not isinstance(receipt, dict) or (
             receipt.get("roi") != recipe.get("roi")
             or receipt.get("metering") != spatial.get("metering")
@@ -1576,7 +1613,7 @@ class WorkflowProject:
             raise ValueError("当前引擎不使用原生分区避让")
         receipt = self.metering_receipt()
         recipe = self.recipe()
-        spatial = recipe.get("native_spatial_controls", {})
+        spatial = meter_space(recipe)
         if (
             recipe["roi"] != receipt.get("roi")
             or spatial.get("metering") != receipt.get("metering")
@@ -1586,7 +1623,19 @@ class WorkflowProject:
         boxes = receipt.get("report", {}).get("candidate_exclusions", [])
         if not boxes:
             raise ValueError("本次没有可确认的候选；这不代表底片没有异常")
-        excluded = spatial["metering"]["excluded_rois"] + boxes
+        existing = spatial["metering"]["excluded_rois"]
+        if recipe.get("smart_metering"):
+            report = receipt["report"]
+            if report.get("application_action") != "suggest" or report.get("fallback"):
+                raise ValueError("本次异常提示缺少可确认的有效结果，可以手动圈定排除区域。")
+            excluded = list(existing)
+            for box in boxes:
+                if box not in excluded:
+                    excluded.append(box)
+            if excluded == existing:
+                return recipe
+        else:
+            excluded = existing + boxes
         if len(excluded) > 64:
             raise ValueError("候选片段过多，请逐处绘制排除区域")
         spatial["metering"]["excluded_rois"] = excluded

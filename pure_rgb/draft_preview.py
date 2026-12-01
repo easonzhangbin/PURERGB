@@ -53,6 +53,13 @@ def _saved_measurement_valid(manifest):
     density window contains a new mask. The save pipeline binds its effective
     window, strict measurement document and spatial snapshot together.
     """
+    if manifest.get("recipe", {}).get("measurement_method") == "smart_zonal":
+        from .measurement_method import validate_saved_smart_measurement
+
+        try:
+            return validate_saved_smart_measurement(manifest)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            return False
     document = manifest.get("recipe", {}).get("density_metering")
     if not document:
         return True
@@ -191,8 +198,9 @@ def _replay_setup(recipe, mode):
     }
     # Shared measurement belongs to every engine's analysis context. Keep it
     # even if a future editing contract admits it as a preview control.
-    if recipe.get("density_metering"):
-        result["density_metering"] = deepcopy(recipe["density_metering"])
+    for key in ("density_metering", "smart_metering"):
+        if recipe.get(key):
+            result[key] = deepcopy(recipe[key])
     spatial = recipe.get("native_spatial_controls") if mode == "native" else None
     if spatial:
         result["spatial_analysis"] = {
@@ -369,7 +377,8 @@ class DraftPreview:
         else:
             saved = self._saved_orientation(request, recipe, mode)
             if saved is None and (not request.get("full_resolution")
-                                  and (recipe.get("density_metering") or recipe.get("native_spatial_controls"))):
+                                  and (recipe.get("density_metering") or recipe.get("native_spatial_controls")
+                                       or recipe.get("smart_metering"))):
                 saved = self._saved_crop(recipe, mode, False)
             if saved is not None:
                 self.metering_receipt = self._metering_receipt(self.manifest, mode)
@@ -384,7 +393,9 @@ class DraftPreview:
         interactive = render_interactive_post(self, request, recipe, mode)
         if interactive is not None:
             return interactive
-        if recipe.get("measurement_method") == "negpy":
+        from .measurement_method import uses_native_endpoints
+
+        if uses_native_endpoints(recipe):
             from .native_original_preview import try_original_density_screen
 
             native_sample = try_original_density_screen(self, request, recipe, mode)
@@ -706,6 +717,16 @@ class DraftPreview:
             records = metering_zone_records(processing.get("metering_window") or {})
             return {"zones": records} if records else {}
 
+        if manifest["recipe"].get("measurement_method") == "smart_zonal":
+            from .metering_hover_v45 import smart_receipt_fields
+
+            document = manifest["recipe"].get("smart_metering") or {}
+            processing = manifest.get("smart_density_processing") or {}
+            return deepcopy(dict(roi=manifest["roi"], metering=document.get("metering"),
+                                 automatic=document.get("automatic_avoidance"),
+                                 report=processing.get("automatic_avoidance") or {},
+                                 **_zone_receipt(processing),
+                                 **smart_receipt_fields(processing.get("metering_window") or {})))
         shared = manifest["recipe"].get("density_metering")
         if shared:
             processing = manifest.get("shared_measurement_processing", {})

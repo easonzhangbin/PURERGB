@@ -8,6 +8,7 @@ from negpy.kernel.caching.logic import calculate_config_hash
 from negpy.services.rendering.engine import DarkroomEngine
 
 from .diagnostics import event, span
+from .measurement_method import smart_support_requested, uses_native_endpoints
 
 
 _METER_PROXY_MAX_EDGE = 768
@@ -567,7 +568,7 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     locator = bool(request.get("crop_locator"))
     crop_grid = locator and request.get("crop_source_grid") is True
     engine_proxy = request.get("engine_proxy") is True
-    if ((mode != "native" and not nikon and not flex) or recipe.get("measurement_method") != "negpy"
+    if ((mode != "native" and not nikon and not flex) or not uses_native_endpoints(recipe)
             or recipe.get("source_mode")
             or request.get("full_resolution")
             or (request.get("repair_plan") is not None
@@ -681,7 +682,8 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     repair_proxy = (request.get("defer_repair") is True and native_tone and viewport is None
                     and edge is not None and (approximate or stage == "base"))
 
-    if (cache.certificate is None and getattr(owner, "path", None) is not None
+    masked = smart_support_requested(recipe)
+    if (not masked and cache.certificate is None and getattr(owner, "path", None) is not None
             and native_tone and edge and edge <= _METER_PROXY_MAX_EDGE
             and viewport is None and not locator and not highlight and not film
             and (request.get("repair_plan") is None or repair_proxy)):
@@ -717,7 +719,11 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
         # SDK normalization applies this matrix to the original source exactly
         # once. The reference meter is bound to the same film configuration.
         config = film_config(config, film)
-    config = original_config(config, roi, shape)
+    smart_window = None
+    if masked:
+        config, smart_window = cache.smart_render_config(config, roi, recipe)
+    else:
+        config = original_config(config, roi, shape)
     finer_key = None
     interactive = engine_proxy or alternate_drag
     if (edge and native_tone and viewport is None
@@ -733,7 +739,7 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
                 finer_key = normal_key
                 step *= factor
                 phase = oriented_source_sample_roi(rectangle, direction, step)
-    if (edge and edge <= _METER_PROXY_MAX_EDGE and native_tone and viewport is None
+    if (not masked and edge and edge <= _METER_PROXY_MAX_EDGE and native_tone and viewport is None
             and not interactive and not highlight and not headroom and not print_ev
             and (request.get("metering_edit") is True or not cache.original_meter_values
                  or _meter_drag_changes_process(cache, config))):
@@ -934,7 +940,11 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     owner.output_size, owner.sample_step, owner.viewport_result = size, step, viewport
     if mode == "native" and not highlight:
         owner.native_print = cached["native_print"]
-    owner.metering_receipt = dict(roi=list(roi), metering=None, automatic=None, report={})
+    if mode == "native" and recipe.get("measurement_method") == "smart_zonal":
+        owner.metering_receipt = dict(cache.smart_review_receipt(
+            recipe, roi, cached["bounds"], smart_window, config, interactive=bool(edge)))
+    else:
+        owner.metering_receipt = dict(roi=list(roi), metering=None, automatic=None, report={})
     if highlight:
         owner.metering_receipt["highlight_reference_roi"] = list(highlight["reference_roi"])
     owner.preview_quality = {

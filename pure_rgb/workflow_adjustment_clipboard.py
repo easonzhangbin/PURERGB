@@ -12,6 +12,7 @@ from .positive_post import POST_SPECS
 from .professional_controls import NATIVE_SPECS
 from .workflow_attention import attach_attention
 from .workflow_glass import prepare_glass
+from .measurement_method import uses_native_endpoints
 from .workflow_ui_model import RESULT_MODES
 
 GROUPS = {
@@ -54,7 +55,7 @@ def available_groups(source, photo, engine):
         origin = source["recipe"]
         origin_high = origin.get("highlight_controls") or source.get("suspended_highlight_controls")
         if _has_density_headroom(origin):
-            if rgb and target.get("measurement_method") == "negpy":
+            if rgb and uses_native_endpoints(target):
                 result.add("highlight")
         elif (not origin_high or target.get("highlight_controls")
               or photo.get("suspended_highlight_controls")
@@ -76,7 +77,7 @@ def available_groups(source, photo, engine):
 
 
 def _has_density_headroom(recipe):
-    return recipe.get("measurement_method") == "negpy" and headroom_selected(recipe)
+    return uses_native_endpoints(recipe) and headroom_selected(recipe)
 
 
 def _fields(target, source, keys):
@@ -201,7 +202,7 @@ def _copy_highlight_adjustments(target, source, photo):
         values.pop(HEADROOM_CONTROL, None)
         values[HEADROOM_STRENGTH] = native_headroom_strength(origin)
         return
-    if target.get("measurement_method") == "negpy":
+    if uses_native_endpoints(target):
         _fields(_values(target, "native_controls"), {}, _HEADROOM_FIELDS)
     source_high = origin.get("highlight_controls")
     source_settings = source_high or source.get("suspended_highlight_controls")
