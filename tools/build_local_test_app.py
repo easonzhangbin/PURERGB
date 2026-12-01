@@ -21,7 +21,11 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 FLAT = Path("assets/branding/deliveries/2026-11-17-flat")
 SPLASH = Path("assets/branding/deliveries/2026-11-13-png-final/Asset-1@2x.png")
-GUIDES = (Path("docs/OPERATING_MANUAL.zh-CN.md"), Path("docs/RGB_LIGHT_BALANCE_BILINGUAL.md"))
+GUIDES = (
+    Path("docs/OPERATING_MANUAL.zh-CN.md"),
+    Path("docs/RGB_LIGHT_BALANCE_BILINGUAL.md"),
+    Path("docs/releases/smart-zonal-metering.md"),
+)
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "* 2.*", "usability_check.py")
 _IGNORE_PACKAGES = shutil.ignore_patterns(
     "__pycache__", "*.pyc", ".DS_Store", "*.pth", "_virtualenv*", "__editable__*",
@@ -201,6 +205,9 @@ def build(output, *, portable=False, build_number="15", test_build=False, qt_pac
         copy_file(SPLASH, source)
         for guide in GUIDES:
             copy_file(guide, source)
+        release_notes = Path("docs/releases") / f"{release}.md"
+        if (ROOT / release_notes).is_file():
+            copy_file(release_notes, source)
         shutil.copytree(ROOT / "docs/images", source / "docs/images",
                         ignore=IGNORE, copy_function=shutil.copyfile)
         copy_file(Path("THIRD_PARTY_NOTICES.md"), source)

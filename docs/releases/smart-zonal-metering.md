@@ -1,6 +1,6 @@
 # 智能分区密度测量 / Smart zonal density metering
 
-在彩色三色 RAW 工作流中，打开「画幅与测量 → 密度测量算法 → 智能分区测量」。这是 `main` 分支在 0.2.7 之后新增的可选模式。新照片默认使用 NegPy 原生测量，已保存的旧分区配方继续使用原算法。[English](#english)
+在彩色三色 RAW 工作流中，打开「画幅与测量 → 密度测量算法 → 智能分区测量」。0.2.8 正式版首次提供这个可选模式。新照片默认使用 NegPy 原生测量，已保存的旧分区配方继续使用原算法。[English](#english)
 
 ## 为什么床单和猫眼容易过亮
 
@@ -26,7 +26,7 @@
 
 ## English
 
-Available from source on `main` after 0.2.7, smart zonal metering is an optional mode for color RAW triplets in **Framing and Measurement**. Original NegPy metering remains the default, and saved legacy zonal recipes retain their original interpretation.
+First shipped in version 0.2.8, smart zonal metering is an optional mode for color RAW triplets in **Framing and Measurement**. Original NegPy metering remains the default, and saved legacy zonal recipes retain their original interpretation.
 
 The old estimator summarized each subdivision with channel medians. A narrow fold in a sunlit sheet or the glint in a cat’s eye can occupy a minority of pixels in every subdivision it crosses. In the cat frame above, those medians narrowed the dense end of the measured negative and lifted the positive highlights, even though the detector had excluded no regions. Using the same RAW triplet, 200% flat-field correction, measurement rectangle, crop, Digital paper and 0 EV print exposure, median linear output luminance was **20.00% with the legacy grid and 8.93% with both smart and original metering**. The corresponding 95th percentiles were 67.55% and 36.73%. These luminance statistics sample every fourth row and column.
 

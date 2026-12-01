@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "NegPy 模式可先显示代理预览，Nikon 滑杆与 Flex 精化更快。\n"
-            "已修复过小密度选区导致的预览失败。查看实拍对照，了解 PURE RGB 在 NegPy 模式中如何找回高光纹理。"
+            "「画幅与测量」新增智能分区测量。可先看排除候选区域会怎样改变亮部和暗部，再决定是否采用。\n"
+            "修复了更换排除区域后，预览仍可能沿用旧密度结果的问题。"
         )
         self.open_button.setText("查看更新说明")
         self.show()
