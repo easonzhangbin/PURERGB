@@ -6,6 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 
 from . import VENDOR_ROOT
@@ -53,18 +54,89 @@ def _listed_paths(value):
         yield value
 
 
+def offline_capture_binding(manifest):
+    """Cheap identity of the exact decode the worker must authenticate before saving a fit."""
+    from . import decoded_cache
+    from .native import triplet_decode_config
+    from .raw_import import is_standard_import
+
+    try:
+        directory = decoded_cache._directory()
+        recipe = manifest["recipe"]
+        if (not decoded_cache._enabled() or directory is None or manifest.get("state") != "complete"
+                or manifest.get("raw_hashes_unchanged") is not True or not is_standard_import(recipe["raw_import"])):
+            return None
+        inputs = manifest["inputs"]
+        if [r["role"] for r in inputs] != list("RGB") or [r["path"] for r in inputs] != recipe["raw"]:
+            return None
+        receipt = manifest["raw_import_receipt"]
+        config = triplet_decode_config(*recipe["raw"][1:])
+        shape = decoded_cache.source_anchor(manifest)["flatfield_reference_shape"] if recipe.get("flatfield") else None
+        key = decoded_cache.cache_key(manifest, recipe, config.to_dict(), shape)
+        if not key:
+            return None
+        stamps = []
+        for path in decoded_cache._entry_paths(directory, key):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return _digest([key, receipt["source_pixels_sha256"], receipt["geometry_token"], stamps])
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
 def fit_key(manifest, context, repair, edge, *, review=False):
-    """Match source lifetime as well as the renderer, recipe and immutable job."""
+    """Identify the chosen engine's tested dependencies at request or restore time."""
+    from .output_orientation_cache import _color_recipe
+    from .workflow_ui_model import RESULT_MODES
+
+    context.pop("fit_offline_binding", None)
     try:
         data = Path(manifest).read_bytes()
         doc = json.loads(data)
         calibration = doc.get("calibration") or {}
         recipe = context["recipe"]
-        # Film matrices are frozen inside the recipe. Their TOML origin can
-        # legitimately point at a previous installation that no longer exists.
-        dependencies = [doc["inputs"], doc["results"], {k: v for k, v in recipe.items() if k != "native_film"},
+        if _digest(recipe) != context["recipe_sha256"]:
+            return None
+        mode = RESULT_MODES[context["engine"]]
+        active = _color_recipe(recipe, mode)
+        if "output_orientation" in recipe:
+            active["output_orientation"] = recipe["output_orientation"]
+        if mode != "native":
+            # Alternate engines can use the shared Native density support, and
+            # recipe validity also depends on the Native process/point settings.
+            for field in ("native_controls", "native_spatial_controls"):
+                if field in recipe:
+                    active[field] = recipe[field]
+        # Nikon CMS may consume the neutral Native TIFF. Flex selects its ICC
+        # from Native, then Flex, then the first saved TIFF, in that order.
+        records = doc["results"]
+        selected = records.get(mode, {})
+        reference = records.get("native", {})
+        if mode == "flex-endpoint" and not reference:
+            reference = selected or next(iter(records.values()), {})
+        inputs = set(_listed_paths(doc["inputs"]))
+        # The matrix is frozen; its origin TOML and unrelated profiles are not
+        # file dependencies. Keep all potential reference TIFFs of this engine.
+        dependencies = [selected.get("path"), reference.get("path"),
+                        {k: v for k, v in active.items() if k not in ("raw", "native_film")},
                         repair, calibration.get("path"), calibration.get("gain_path")]
         source = [(name, _identity(Path(name))) for name in sorted(set(_listed_paths(dependencies)))]
+        offline = False
+        for name in sorted(inputs):
+            try:
+                identity = _identity(Path(name))
+            except FileNotFoundError:
+                offline = True
+                identity = None
+            source.append((name, identity))
+        capture = None
+        if offline:
+            capture = offline_capture_binding(doc)
+            if capture is None:
+                return None
+            context["fit_offline_binding"] = capture
         backend = None
         if repair and repair.get("backend"):
             from .repair_bridge import DEFAULT_BACKEND
@@ -72,13 +144,13 @@ def fit_key(manifest, context, repair, edge, *, review=False):
 
             backend = _backend_files(DEFAULT_BACKEND)
         nikon = None
-        if context["engine"] == "nikon" and context["recipe"].get("nikon_research_controls"):
+        if mode == "cool-shared-rgb" and active.get("nikon_research_controls"):
             from .nikon_research_workflow import checked_nikon_resources
 
             nikon = checked_nikon_resources()["binding_sha256"]
-        return _digest([2, nikon, backend, hashlib.sha256(data).hexdigest(),
-                        context["photo"], context["engine"], context["recipe_sha256"],
-                        context.get("repair_plan_sha256"), source, edge, review])
+        return _digest([3, nikon, backend, hashlib.sha256(data).hexdigest(),
+                        context["photo"], mode, active, context.get("repair_plan_sha256"),
+                        source, capture, edge, review])
     except (OSError, KeyError, ValueError, TypeError):
         return None
 
@@ -121,6 +193,12 @@ class RetainedFitStore:
             return
         current, reference, context = lease.current, lease.reference, lease.context
         quality = context.get("preview_quality") or {}
+        predicted = context.get("fit_offline_binding")
+        if (bool(quality.get("offline_raw")) != bool(predicted)
+                or quality.get("offline_fit_binding") != predicted):
+            # A live worker may still hold the previously verified pixels after
+            # the backing file changes. Never archive them under the new stamp.
+            return
         if (context.get("engine") == "native" and (context.get("recipe") or {}).get("measurement_method")
                 in ("zonal", "smart_zonal") and metering is None):
             return
@@ -130,11 +208,10 @@ class RetainedFitStore:
             return
         self.root.mkdir(parents=True, exist_ok=True)
         destination = self.root / key
-        if (destination / "frame.json").is_file():
+        if (destination / "frame.json").is_file() and self.load(key) is not None:
             # A regular fit and a tone-refined fit can have different sample
             # grids. Record which verified variant was actually shown last.
             os.utime(destination / "frame.json")
-            os.utime(destination)
             return
         partial = Path(tempfile.mkdtemp(prefix=".writing-", dir=self.root))
         try:

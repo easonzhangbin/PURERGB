@@ -63,6 +63,8 @@ class _CaptureProcessor(ImageProcessor):
 
 
 def open_capture(owner):
+    from .workflow_retained_fit import offline_capture_binding
+
     recipe = owner.recipe
     manifest = owner.manifest
     if (not is_standard_import(recipe.get("raw_import"))
@@ -74,12 +76,15 @@ def open_capture(owner):
     processor = _CaptureProcessor(use_gpu=False)
     processor.offline_raw_paths = owner.offline_raw_paths
     try:
+        binding = offline_capture_binding(manifest)
         restored = restore_source(processor, manifest, recipe, config.to_dict(), shape,
                                   red, config, frozen=True, offline=True)
         if restored is None:
             raise source_unavailable(owner.offline_raw_paths)
         source, certificate = restored
-        return SimpleNamespace(processor=processor, config=config, source=source), certificate
+        if binding is not None and binding != offline_capture_binding(manifest):
+            binding = None
+        return SimpleNamespace(processor=processor, config=config, source=source, retained_fit_binding=binding), certificate
     except BaseException:
         processor.cleanup()
         processor.destroy_all()

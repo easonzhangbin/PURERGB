@@ -279,7 +279,7 @@ def _color_anchor_tile(owner, recipe, mode, source_roi, step):
 
     anchor_recipe = _anchor_recipe(recipe, mode)
     key = hashlib.sha256(_canonical([mode, anchor_recipe]).encode()).hexdigest()
-    if owner.anchor is None or owner.anchor["key"] != key:
+    if not owner._activate_existing_anchor(mode, key):
         if not owner._saved_neutral_eligible(anchor_recipe, mode):
             return None
         owner._use_saved_anchor(mode, key)

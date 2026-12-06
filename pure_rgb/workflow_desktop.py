@@ -540,6 +540,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.preview_scopes.cancel()
         self.scope_panel.set_scope_data(None)
         self.scope_panel.caption.setText("正在更新当前引擎的 RGB 取样")
+        self.display_serial += 1
+        self.base_display_pending = None
         self.token += 1
         self.live.invalidate(self.token)
         self.mark_preview_pending()
@@ -2297,15 +2299,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.begin_selection("crop")
         elif route_changed and had_stage and self.current_photo()["initial_job"]:
             self.preview_timer.stop()
-            job = self.project.saved_job()
-            if job and not self.project.dirty():
-                sample = self.project.workspace.sample(job)
-                self.load_records(*self.saved_images(sample))
-            elif not self.tasks.busy:
-                if index == 3:
-                    self.request_engine_preview()
-                else:
-                    self.request_preview()
+            self.request_engine_preview()
         if index == 0:
             self.schedule_import_preview()
         elif index == 3 and previous_stage != index:
@@ -3255,13 +3249,13 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.preview_timer.start()
         self.schedule_import_preview()
 
-    def restore_retained_fit(self):
+    def restore_retained_fit(self, *, engine_switch=False):
         from .workflow_retained_fit import fit_key
 
         if not self.retained_fits.root.is_dir():
             return False
         try:
-            recipe = self.project.recipe()
+            recipe = self.project.prepare_highlight_reference() if engine_switch else self.project.recipe()
             repair = self.project.repair_context(recipe=recipe)
             context = self.preview_context(recipe=recipe, repair_plan=repair)
             review = (self.step == 2 and context["engine"] == "native"
@@ -3277,7 +3271,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 and not frame["context"].get("review_zonal_highlights")):
             return False
         context.update(frame["context"], retained_fit=frame["key"], retained_metering=frame.get("metering"))
-        self.load_records(*frame["records"], context=context, reset=True, sample_step=frame["step"])
+        self.load_records(*frame["records"], context=context, reset=not engine_switch, sample_step=frame["step"])
         return True
 
     def import_preview_context(self):
@@ -3757,12 +3751,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.sync_controls()
             self.refresh_photos()
             if self.current_photo()["initial_job"]:
-                job = self.project.saved_job()
-                if job and not self.project.dirty():
-                    sample = self.project.workspace.sample(job)
-                    self.load_records(*self.saved_images(sample))
-                else:
-                    self.request_engine_preview()
+                self.request_engine_preview()
         except Exception as error:
             self.error(error)
             self.sync_controls()
@@ -5368,12 +5357,20 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def request_engine_preview(self):
         from .workflow_engine_preview import restore_visible_engine_preview
 
-        if restore_visible_engine_preview(self):
+        if self.step == 3 and restore_visible_engine_preview(self):
             return
-        if self.canvas.fit_mode and not self.compare.isChecked() and self._can_show_tone_frame():
-            self.request_preview(tone_edit=True, interactive_edge=704, engine_proxy=True)
-        else:
-            self.request_preview()
+        if self.step in (2, 3) and self.restore_retained_fit(engine_switch=True):
+            return
+        job = self.project.saved_job()
+        if job and not self.project.dirty(saved=job):
+            sample = self.project.workspace.sample(job)
+            self.load_records(*self.saved_images(sample))
+        elif not self.tasks.busy:
+            if (self.step == 3 and self.canvas.fit_mode and not self.compare.isChecked()
+                    and self._can_show_tone_frame()):
+                self.request_preview(tone_edit=True, interactive_edge=704, engine_proxy=True)
+            else:
+                self.request_preview()
 
     def request_preview(self, full=False, *, tone_edit=False, interactive_edge=None, settled_drag=False,
                         engine_proxy=False, released_proxy=False):
@@ -5690,7 +5687,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         activity_started = None
         if activity is not None and activity_claim:
             if not activity.active or activity.token != token:
-                activity.start(token, "正在更新显示色彩…", stage="display")
+                activity.start(token, "正在更新显示色彩…", stage="display", quiet_for=0.18 if retained else 0)
             activity_started = activity.started
             activity.progress(dict(token=token, stage="display", message="正在处理显示色彩…", fraction=0.97))
 

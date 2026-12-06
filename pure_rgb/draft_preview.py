@@ -284,6 +284,7 @@ class DraftPreview:
         self.saved_highlight_evidence = None
         self.directory = Path(state_directory).resolve()
         self.anchor = None
+        self.inactive_anchors = {}
         self.saved_session = None
         self.nikon_preview = None
         self.flex_preview = None
@@ -621,7 +622,7 @@ class DraftPreview:
             anchor_key=(self.anchor or {}).get("key", "-")[:12],
             anchor_owned=(self.anchor or {}).get("owned"),
         )
-        warm_anchor = self.anchor is not None and self.anchor["key"] == key
+        warm_anchor = self._activate_existing_anchor(mode, key)
         if not warm_anchor:
             if saved_anchor:
                 self._use_saved_anchor(mode, key)
@@ -730,8 +731,8 @@ class DraftPreview:
             or _identity(record["path"]) != identity
         ):
             raise ValueError("已保存成片不符合完整源网格／ICC锚点契约")
-        old = self.anchor
-        self.anchor = dict(
+        self._replace_anchor(dict(
+            mode=mode,
             key=key,
             directory=None,
             owned=False,
@@ -739,13 +740,11 @@ class DraftPreview:
             record=record,
             identity=identity,
             icc=icc,
-        )
+        ))
         if pixels.nbytes <= cache_budget_bytes():
             self.anchor["pixels"] = np.frombuffer(
                 pixels.tobytes(), dtype=np.uint16
             ).reshape(pixels.shape)
-        if old is not None and old.get("owned", True):
-            shutil.rmtree(old["directory"], ignore_errors=True)
 
     def _saved_orientation(self, request, recipe, mode):
         """Permute a verified full saved result before considering RAW or Lab."""
@@ -884,6 +883,43 @@ class DraftPreview:
             session.processor.cleanup()
             session.processor.destroy_all()
 
+    def _replace_anchor(self, anchor):
+        # Keep the previous engine's neutral TIFF for this authenticated RAW
+        # session. Only the active engine may keep its full-sized pixels in RAM.
+        mode = anchor["mode"]
+        superseded = self.inactive_anchors.pop(mode, None)
+        if superseded is not None:
+            shutil.rmtree(superseded["directory"], ignore_errors=True)
+        previous, self.anchor = self.anchor, anchor
+        if previous is None or not previous["owned"]:
+            return
+        previous.pop("pixels", None)
+        if previous["mode"] == mode:
+            shutil.rmtree(previous["directory"], ignore_errors=True)
+            return
+        self.inactive_anchors[previous["mode"]] = previous
+        while sum(a["identity"][2] for a in self.inactive_anchors.values()) > cache_budget_bytes():
+            oldest = self.inactive_anchors.pop(next(iter(self.inactive_anchors)))
+            shutil.rmtree(oldest["directory"], ignore_errors=True)
+
+    def _activate_existing_anchor(self, mode, key):
+        if self.anchor is not None and self.anchor["key"] == key:
+            return True
+        previous = self.inactive_anchors.get(mode)
+        if previous is None or previous["key"] != key:
+            return False
+        self.inactive_anchors.pop(mode)
+        try:
+            current = _identity(previous["record"]["path"])
+        except OSError:
+            current = None
+        if current != previous["identity"]:
+            shutil.rmtree(previous["directory"], ignore_errors=True)
+            return False
+        self._release_saved_session()
+        self._replace_anchor(previous)
+        return True
+
     def close(self):
         self._orientation_saved = None
         if self.density_preview is not None:
@@ -899,6 +935,9 @@ class DraftPreview:
             if self.anchor.get("owned", True):
                 shutil.rmtree(self.anchor["directory"], ignore_errors=True)
             self.anchor = None
+        for anchor in self.inactive_anchors.values():
+            shutil.rmtree(anchor["directory"], ignore_errors=True)
+        self.inactive_anchors.clear()
 
     def _build_anchor(self, recipe, mode, key):
         if self.offline_raw_paths:
@@ -974,8 +1013,8 @@ class DraftPreview:
             finally:
                 shutil.rmtree(path, ignore_errors=True)
             raise
-        old = self.anchor
-        self.anchor = dict(
+        self._replace_anchor(dict(
+            mode=mode,
             key=key,
             directory=path,
             owned=True,
@@ -983,14 +1022,12 @@ class DraftPreview:
             record=record,
             identity=identity,
             icc=icc,
-        )
+        ))
         if pixels.nbytes <= cache_budget_bytes():
             # Bytes backing prevents accidental writeability changes through views.
             self.anchor["pixels"] = np.frombuffer(
                 pixels.tobytes(), dtype=np.uint16
             ).reshape(pixels.shape)
-        if old is not None and old.get("owned", True):
-            shutil.rmtree(old["directory"], ignore_errors=True)
 
     @staticmethod
     def _finish(pixels, recipe, mode, *, fit=False):

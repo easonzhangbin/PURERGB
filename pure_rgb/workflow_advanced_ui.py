@@ -127,6 +127,7 @@ class AdvancedPanel(QWidget):
         self.groups = ()
         self.pages = {}
         self.headers = {}
+        self.group_widgets = {}
         self.initial_values = {}
         self.reset_groups = set()
         self.loading = False
@@ -176,48 +177,57 @@ class AdvancedPanel(QWidget):
         self.group_host.updateGeometry()
         self.updateGeometry()
 
+    def _show_groups(self, groups):
+        expanded = {key: header.isChecked() for key, header in self.headers.items()}
+        while self.group_layout.count():
+            self.group_layout.takeAt(0).widget().hide()
+        self.pages.clear()
+        self.headers.clear()
+        for group in groups:
+            # Keep one widget pair per control group. A profile or measurement
+            # change can redefine its limits, choices or defaults under the same key.
+            cached = self.group_widgets.get(group.key)
+            if cached is None or cached[0] != group:
+                if cached is not None:
+                    for widget in cached[1:]:
+                        widget.deleteLater()
+                header = DisclosureButton(group.title)
+                header.setAccessibleName(group.title)
+                header.setObjectName("advancedGroupHeader")
+                page = FieldPage(group.specs, group.note)
+                page.changed.connect(self.schedule_changes)
+                page.reset_requested.connect(lambda key=group.key: self.reset_groups.add(key))
+                header.toggled.connect(lambda checked, key=group.key: self._set_expanded(key, checked))
+                self.group_widgets[group.key] = (group, header, page)
+            else:
+                _, header, page = cached
+            self.headers[group.key], self.pages[group.key] = header, page
+            self.group_layout.addWidget(header)
+            self.group_layout.addWidget(page)
+            header.show()
+            visible = expanded.get(group.key, self.default_expanded)
+            header.setChecked(visible)
+            page.setVisible(visible)
+        self.expand_all_button.setEnabled(bool(groups))
+        self.collapse_all_button.setEnabled(bool(groups))
+
     def configure(self, recipe, engine, bw, stage):
         self.cancel_pending()
-        expanded = {key: header.isChecked() for key, header in self.headers.items()}
         self.loading = True
         try:
             self.original = deepcopy(recipe)
             self.engine, self.bw, self.stage = engine, bw, stage
             self.result_recipe = None
-            self.groups = advanced_groups(recipe, engine, bw, stage)
+            groups = advanced_groups(recipe, engine, bw, stage)
+            if self.groups != groups or not self.group_widgets:
+                self._show_groups(groups)
+            self.groups = groups
             self.reset_groups.clear()
             self.initial_values = {}
-            self.pages = {}
-            self.headers = {}
-            while self.group_layout.count():
-                item = self.group_layout.takeAt(0)
-                widget = item.widget()
-                if widget is not None:
-                    widget.setParent(None)
-                    widget.deleteLater()
-            for group in self.groups:
-                header = DisclosureButton(group.title)
-                header.setAccessibleName(group.title)
-                header.setObjectName("advancedGroupHeader")
-                page = FieldPage(group.specs, group.note)
+            for group in groups:
+                page = self.pages[group.key]
                 page.set_values(advanced_values(recipe, group.key))
-                self.pages[group.key] = page
-                self.headers[group.key] = header
                 self.initial_values[group.key] = page.values()
-                page.changed.connect(self.schedule_changes)
-                page.reset_requested.connect(
-                    lambda key=group.key: self.reset_groups.add(key)
-                )
-                header.toggled.connect(
-                    lambda checked, key=group.key: self._set_expanded(key, checked)
-                )
-                self.group_layout.addWidget(header)
-                self.group_layout.addWidget(page)
-                page.hide()
-                if expanded.get(group.key, self.default_expanded):
-                    header.setChecked(True)
-            self.expand_all_button.setEnabled(bool(self.groups))
-            self.collapse_all_button.setEnabled(bool(self.groups))
             self.error.clear()
         finally:
             self.loading = False
@@ -233,24 +243,8 @@ class AdvancedPanel(QWidget):
                 self.timer.start(35 if self.live_tone else 300)
 
     def rebase(self, recipe):
-        """Refresh a committed recipe while retaining accordion state and widgets."""
-        self.cancel_pending()
-        groups = advanced_groups(recipe, self.engine, self.bw, self.stage)
-        if groups != self.groups:
-            self.configure(recipe, self.engine, self.bw, self.stage)
-            return
-        self.loading = True
-        try:
-            self.original = deepcopy(recipe)
-            self.result_recipe = None
-            self.reset_groups.clear()
-            for group in self.groups:
-                page = self.pages[group.key]
-                page.set_values(advanced_values(recipe, group.key))
-                self.initial_values[group.key] = page.values()
-            self.error.clear()
-        finally:
-            self.loading = False
+        """Refresh committed values while retaining applicable controls."""
+        self.configure(recipe, self.engine, self.bw, self.stage)
 
     def apply_changes(self):
         """Publish a whole valid recipe; retain invalid edits for correction."""

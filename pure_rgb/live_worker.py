@@ -1239,6 +1239,11 @@ def main():
             offline_raw = bool(getattr(session, "offline_raw_paths", ()))
             if offline_raw:
                 quality = {**(quality or {}), "offline_raw": True}
+                if desktop and not interactive and not request.get("viewport"):
+                    captured = getattr(getattr(session, "density_preview", None), "session", None)
+                    binding = getattr(captured, "retained_fit_binding", None)
+                    if binding:
+                        quality["offline_fit_binding"] = binding
             visible_binding = capture_binding = None
             if desktop and not interactive and not offline_raw:
                 if not (quality or {}).get("approximate") and hasattr(session, "visible_engine_binding"):
