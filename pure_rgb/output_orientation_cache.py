@@ -23,6 +23,8 @@ _ENGINE_DOCUMENTS = {
     "native": {
         "native_controls",
         "native_float_controls",
+        "metered_highlight_area",
+        "zonal_global_headroom",
         "native_spatial_controls",
         "highlight_controls",
         "native_film",

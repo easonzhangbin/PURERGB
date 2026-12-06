@@ -5,6 +5,9 @@ from copy import deepcopy
 import math
 
 
+METERED_HIGHLIGHT_COLOR = "#d8abff"
+
+
 _FALLBACKS = {
     "advisory-only": "当前策略仅提供建议",
     "area-budget-exceeded": "候选面积超过自动排除上限",
@@ -141,6 +144,13 @@ def build_metering_hover(recipe, receipt, shown_recipe, roi, protected_rois=(), 
         add("auto_exclusion" if applied else "auto_candidate", _rectangle(box),
             "自动排除" if applied else "自动避让候选", *details,
             applied="已生效" if applied else "待更新" if not fresh else "仅建议" if action == "suggest" else "未生效")
+    if fresh and recipe.get("measurement_method") in ("zonal", "smart_zonal"):
+        evidence = receipt.get("highlight_evidence") or {}
+        for region in evidence.get("regions", ()):
+            add("metered_highlight", region["shape"], "正片高光 · 负片厚端",
+                f"该区域有 {region['sample_count']:,} 个高光采样点，"
+                f"其中 {region['outside_dense_count']:,} 个在至少两路超出测量厚端。",
+                "这些读数来自负片透射信号。", applied="已识别")
     grid = None
     if show_grid:
         records = receipt.get("zones") or []

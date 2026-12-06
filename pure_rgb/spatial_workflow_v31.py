@@ -39,6 +39,7 @@ from .native_spatial_v30 import (
     LAB_RANGES,
     NativeSpatialCPU,
     _FIRST_PRINT_EV_ENGINE,
+    _BUILD78_ENGINE,
     _PRE_PRINT_EV_ENGINE,
     _local,
     _render_configuration,
@@ -518,7 +519,7 @@ def _load_snapshot(snapshot, source, config, roi, document, source_key, highligh
         data.get("sha256") == _digest({k: v for k, v in data.items() if k != "sha256"}),
         "Spatial workflow snapshot checksum changed",
     )
-    from .film_density_domain_v45 import _FIRST_PRINT_EV_ADAPTER, _PRE_PRINT_EV_ADAPTER
+    from .film_density_domain_v45 import _BUILD78_ADAPTER, _FIRST_PRINT_EV_ADAPTER, _PRE_PRINT_EV_ADAPTER
 
     runtime = _runtime()
     previous_runtime = {
@@ -558,6 +559,18 @@ def _load_snapshot(snapshot, source, config, roi, document, source_key, highligh
         "spatial_workflow_v31.py": "fe70e99a1c761ad51738534feac93f343bcd35c71e54adb53abe55e0e21caf2b",
         "native_spatial_v30.py": _FIRST_PRINT_EV_ENGINE,
         "film_density_domain_v45.py": _FIRST_PRINT_EV_ADAPTER,
+    })
+    # Build 78's immutable source and density packet predates the optional print-stage scope.
+    previous_runtimes.append({
+        **runtime,
+        "spatial_workflow_v31.py": "4f4d0f34e960ae3f8a205faa689baa5e24f60b8a10fc153cfa505b06906a90ec",
+        "native_spatial_v30.py": _BUILD78_ENGINE,
+        "film_density_domain_v45.py": _BUILD78_ADAPTER,
+    })
+    # Build 79 used the same frozen meter. Only its downstream effect mask changed.
+    previous_runtimes.append({
+        **runtime,
+        "spatial_workflow_v31.py": "d8b022a117beb1018d9c9d79c7ba7cd43e55c2265119ce35c4b8976bf048b258",
     })
     _require(
         data["runtime"] in [runtime, *previous_runtimes]
@@ -679,7 +692,7 @@ def encode_spatial_workflow(
     highlight=None,
     point=None,
     film=None,
-    print_ev=0.0,
+    print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None,
 ):
     """Original full-source CPU -> optional guarded high/point -> SDK RGB16/ICC."""
     if film and film["strength"] != 0:
@@ -687,7 +700,8 @@ def encode_spatial_workflow(
 
         return encode_film_spatial(processor, source, config, records, roi, document,
                                   film=film, source_key=source_key, snapshot=snapshot,
-                                  highlight=highlight, point=point, print_ev=print_ev)
+                                  highlight=highlight, point=point, print_ev=print_ev,
+                                  metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs)
     from .highlight_reference_guarded import apply_highlight_reference_guarded
     from .highlight_workflow import _merge_highlight
     from .native_float import checked_native_float
@@ -728,8 +742,16 @@ def encode_spatial_workflow(
     # Both renderers are local to this one-shot export. Retaining their full
     # intermediate stages cannot accelerate another render and multiplies the
     # peak memory needed by large scans.
+    highlight_evidence = None
+    if metered_area and metered_area["version"] == 1:
+        from .metered_highlights import upgraded_area
+        from .zonal_highlights import legacy_highlight_evidence
+
+        highlight_evidence = legacy_highlight_evidence(readonly, frozen["window"])
+        metered_area = upgraded_area(metered_area, highlight_evidence)
     base_result = base.render(
-        readonly, base._meter, base._render, cache_stages=False, print_ev=print_ev
+        readonly, base._meter, base._render, cache_stages=False, print_ev=print_ev,
+        metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs,
     )
     image = base_result.image
     ref_image = (
@@ -799,6 +821,8 @@ def encode_spatial_workflow(
         input_config_sha256=_digest(_config_document(config)),
         spatial_controls=deepcopy(document),
         metering_window=deepcopy(frozen["window"]),
+        **({"highlight_evidence": highlight_evidence} if highlight_evidence is not None else {}),
+        **({"metered_highlight_strength": headroom_strength} if metered_area else {}),
         automatic_avoidance=frozen["automatic_result"],
         **({"highlight_reference_roi": frozen["highlight_reference_roi"]}
            if highlight and highlight.get("automatic_reference") else {}),

@@ -55,9 +55,11 @@ def available_groups(source, photo, engine):
         origin = source["recipe"]
         origin_high = origin.get("highlight_controls") or source.get("suspended_highlight_controls")
         if _has_density_headroom(origin):
-            if rgb and uses_native_endpoints(target):
+            local = bool(origin.get("metered_highlight_area"))
+            if rgb and (target.get("metered_highlight_area")
+                        or (not local and (uses_native_endpoints(target) or target.get("zonal_global_headroom")))):
                 result.add("highlight")
-        elif (not origin_high or target.get("highlight_controls")
+        elif not target.get("metered_highlight_area") and (not origin_high or target.get("highlight_controls")
               or photo.get("suspended_highlight_controls")
               or target.get("roi") or photo.get("analysis_roi")):
             result.add("highlight")
@@ -77,7 +79,8 @@ def available_groups(source, photo, engine):
 
 
 def _has_density_headroom(recipe):
-    return uses_native_endpoints(recipe) and headroom_selected(recipe)
+    return (uses_native_endpoints(recipe) or recipe.get("metered_highlight_area")
+            or recipe.get("zonal_global_headroom")) and headroom_selected(recipe)
 
 
 def _fields(target, source, keys):
@@ -198,6 +201,15 @@ def _copy_highlight_adjustments(target, source, photo):
     """Copy controls while retaining the target photo's source-coordinate shapes."""
     origin = source["recipe"]
     if _has_density_headroom(origin):
+        local = origin.get("metered_highlight_area")
+        target_area = target.get("metered_highlight_area")
+        if target_area and not local:
+            target_area["base_strength"] = native_headroom_strength(origin)
+            return
+        if local:
+            if target_area is None:
+                return
+            target_area["base_strength"] = local.get("base_strength", 0.)
         values = _values(target, "native_controls", create=True)
         values.pop(HEADROOM_CONTROL, None)
         values[HEADROOM_STRENGTH] = native_headroom_strength(origin)

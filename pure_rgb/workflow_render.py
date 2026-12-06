@@ -15,8 +15,8 @@ import tifffile
 
 from .cli import inspect_tiff
 from .common_positive import (
-    apply_common_positive,
-    checked_common_positive_controls,
+    CURVE_POLICY, uses_positive_curve, apply_common_positive,
+    finishing_positive_controls,
 )
 from .cool_whitepoint_study import lift_codes, SOFT_GAIN, PIVOT
 from .density_matrix import (
@@ -38,8 +38,9 @@ from .measurement_method import (SMART, original_config, original_window, smart_
                                  smart_metering_receipt, uses_native_endpoints)
 from .native import native_export, native_export_settings, open_triplet, sha256
 from .native_headroom import (
-    native_headroom_active, native_headroom_engine, native_headroom_strength, native_local_highlight,
-    print_exposure_receipt,
+    native_headroom_active, native_headroom_engine, metered_headroom, native_local_highlight,
+    NATIVE_HEADROOM_POLICY, uses_native_paper_shoulder,
+    native_tonal_evs, native_tonal_receipt, print_exposure_receipt,
 )
 from .picture import NoReliablePictureRectangle, detect_picture_from_locators
 from .preview_data import MODES
@@ -154,8 +155,9 @@ def _native_highlight_export(
     return result
 
 
-def _native_headroom_export(processor, config, records, export, point=None, *, strength=1.0, print_ev=0.0):
-    with native_headroom_engine(processor, strength=strength, print_ev=print_ev) as mapping:
+def _native_headroom_export(processor, config, records, export, point=None, *, strength=1.0, print_ev=0.0,
+                            area=None, tonal_evs=None):
+    with native_headroom_engine(processor, strength=strength, print_ev=print_ev, area=area, tonal_evs=tonal_evs) as mapping:
         if point:
             payload, float_info = _native_float_export(
                 processor, config, records, export or native_export_settings(config), point,
@@ -485,7 +487,9 @@ def render(request, *, emit_callback=None, prepared_source=None):
         native_overrides = recipe.get("native_controls")
         float_controls = recipe.get("native_float_controls")
         headroom = native_headroom_active(recipe)
+        area, local_strength = metered_headroom(recipe)
         print_ev = native_print_ev(recipe)
+        tonal_evs = native_tonal_evs(recipe)
         highlight_controls = native_local_highlight(recipe)
         spatial_controls = recipe.get("native_spatial_controls")
         # These Native-only renders produce their own RGB16 and export tags.
@@ -496,7 +500,7 @@ def render(request, *, emit_callback=None, prepared_source=None):
         ))
         skip_neutral_native = (
             only_mode == "native"
-            and (headroom or print_ev or spatial_controls or highlight_controls or ordinary_native_edits)
+            and (headroom or print_ev or tonal_evs or spatial_controls or highlight_controls or ordinary_native_edits)
             and not recipe.get("density_metering")
             and not recipe.get("nikon_research_controls")
         )
@@ -513,6 +517,9 @@ def render(request, *, emit_callback=None, prepared_source=None):
                     processor, source, frozen, records, roi, recipe["density_metering"],
                     source_key=_export_source_key(processor, frozen, records),
                 )
+            from .zonal_highlights import legacy_highlight_evidence
+
+            shared_info["highlight_evidence"] = legacy_highlight_evidence(source, shared_info["metering_window"])
             report["shared_measurement_processing"] = shared_info
             report["shared_measurement_snapshot"] = shared_snapshot
         else:
@@ -577,7 +584,7 @@ def render(request, *, emit_callback=None, prepared_source=None):
         if recipe.get("native_film"):
             report["native_film"] = film_receipt
         if only_mode in (None, "native") and (
-            native_overrides
+            native_overrides or tonal_evs
             or not film_receipt["identity"]
             or float_controls
             or highlight_controls
@@ -630,21 +637,34 @@ def render(request, *, emit_callback=None, prepared_source=None):
                         spatial_controls,
                         source_key=source_key,
                         highlight=highlight_controls,
+                        metered_area=area if headroom else None, headroom_strength=local_strength if headroom else 0.,
                         point=float_controls,
                         film=recipe.get("native_film"),
-                        print_ev=print_ev,
+                        print_ev=print_ev, tonal_evs=tonal_evs,
                     )
                 finally:
                     if spatial_certificate is not None:
                         spatial_certificate.close()
+                from .zonal_highlights import legacy_highlight_evidence
+
+                if "highlight_evidence" not in spatial_info:
+                    spatial_info["highlight_evidence"] = legacy_highlight_evidence(
+                        source, spatial_info["metering_window"], matrix=spatial_info.get("effective_matrix"))
                 report["native_spatial_processing"] = spatial_info
                 report["native_spatial_snapshot"] = spatial_snapshot
-            elif headroom or (print_ev and not highlight_controls):
+            elif headroom or tonal_evs or (print_ev and not highlight_controls):
+                if smart and area and area["version"] == 1:
+                    from .metered_highlights import upgraded_area
+
+                    measured = smart_metering_receipt(source, roi, recipe, actual_window, config=adjusted)
+                    area = upgraded_area(area, measured["highlight_evidence"])
+                    if only_mode == "native":
+                        report["smart_density_processing"] = measured
                 emit_event(type="progress", fraction=0.35, message="正在映射负片动态范围并生成正像…")
                 payload, headroom_info, float_info = _native_headroom_export(
                     processor, adjusted, records, export, float_controls,
-                    strength=native_headroom_strength(recipe) if headroom else 0,
-                    print_ev=print_ev,
+                    strength=local_strength if headroom else 0, area=area,
+                    print_ev=print_ev, tonal_evs=tonal_evs,
                 )
                 if headroom:
                     report["native_headroom_processing"] = headroom_info
@@ -705,7 +725,7 @@ def render(request, *, emit_callback=None, prepared_source=None):
                 if float_controls
                 else "v2: Native film calibration and creative overrides excluded from experimental fitting"
             )
-        if smart:
+        if smart and "smart_density_processing" not in report:
             with span("smart_density_diagnostics", roi=roi):
                 report["smart_density_processing"] = smart_metering_receipt(
                     source, roi, recipe, receipt_window, config=receipt_config)
@@ -718,13 +738,13 @@ def render(request, *, emit_callback=None, prepared_source=None):
         def save(mode, px, meta):
             ox0, oy0, ox1, oy1 = output_roi
             px = px[oy0:oy1, ox0:ox1]
-            common = checked_common_positive_controls(
-                recipe.get("common_positive_controls")
-            )
+            common = finishing_positive_controls(recipe, mode)
             if common:
                 with span("common_positive_controls", mode=mode):
                     px = apply_common_positive(px, common)
-                meta = {**meta, "common_positive_controls": common}
+                meta = {**meta, "common_positive_controls": recipe["common_positive_controls"]}
+                if uses_positive_curve(recipe):
+                    meta["positive_curve_policy"] = CURVE_POLICY
             controls = recipe.get("output_controls", {}).get(mode)
             if controls:
                 px, diagnostics = output_codes(px, controls, recipe["exposure_ev"])
@@ -801,13 +821,17 @@ def render(request, *, emit_callback=None, prepared_source=None):
                 "native",
                 native,
                 {
-                    "kind": "NegPy PRINT with density-driven highlight roll-off"
+                    "kind": "NegPy PRINT with density-based tonal exposure"
+                    if tonal_evs else "NegPy PRINT with density-driven highlight roll-off"
                     if headroom else "NegPy PRINT with luminance-only print exposure"
                     if print_ev else "Native PRINT with explicit positive float point controls"
                     if float_controls
                     else "NegPy unchanged renderer",
                     "native_controls": native_overrides,
+                    **({"native_tonal_exposure": native_tonal_receipt(tonal_evs)}
+                       if tonal_evs else {}),
                     **({"native_headroom_processing": headroom_info} if headroom_info else {}),
+                    **({"native_headroom_policy": NATIVE_HEADROOM_POLICY} if uses_native_paper_shoulder(recipe) else {}),
                     **({"native_print_exposure_processing": report["native_print_exposure_processing"]}
                        if print_ev else {}),
                     **(
@@ -958,6 +982,11 @@ def render(request, *, emit_callback=None, prepared_source=None):
             digest = write_capture_proxy(out, report, source, processor)
             if digest:
                 report["native_capture_proxy_sha256"] = digest
+        if "native" in report["results"] and recipe.get("metered_highlight_area"):
+            from .metered_highlight_policy import METERED_HIGHLIGHT_RENDER_POLICY, uses_metered_highlight_matte
+
+            if uses_metered_highlight_matte(recipe):
+                report["metered_highlight_render_policy"] = METERED_HIGHLIGHT_RENDER_POLICY
         report.update(state="complete", raw_hashes_unchanged=True)
     except BaseException as error:
         report.update(state="failed", error=str(error))

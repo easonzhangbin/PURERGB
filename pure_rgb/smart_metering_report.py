@@ -17,11 +17,12 @@ def _digest(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def _zone_readings(source, roi, document):
+def _zone_readings(source, roi, document, support=...):
     """Exact selected areas; bounded samples of linear transmission for the hover display."""
+    if support is ...:
+        support = smart_pixel_support(source.shape, roi, document)
     x0, y0, x1, y1 = roi
     rows, cols = document["zones"]
-    support = smart_pixel_support(source.shape, roi, document)
     # Zone limits use the same half-open edges as the displayed grid.
     xe = [(x1 - x0) * i // cols for i in range(cols + 1)]
     ye = [(y1 - y0) * i // rows for i in range(rows + 1)]
@@ -114,11 +115,14 @@ def _candidate_impact(source, config, roi, meter, window, candidates):
 
 
 def make_receipt(source, roi, recipe, window, *, config=None):
+    from .zonal_highlights import smart_highlight_evidence
+
     document = checked_smart_metering(recipe["smart_metering"])
+    support = smart_pixel_support(source.shape, roi, document["metering"])
     result = asdict(window)
     result["metadata"]["zonal_metering"] = dict(
         statistic="selected-linear-source-log10-p05-p50-p95",
-        zone_records=_zone_readings(source, roi, document["metering"]),
+        zone_records=_zone_readings(source, roi, document["metering"], support),
     )
     advisory = _suggestions(source, roi, document.get("automatic_avoidance"))
     if (
@@ -146,6 +150,7 @@ def make_receipt(source, roi, recipe, window, *, config=None):
         contract_document=document,
         metering_window=result,
         automatic_avoidance=advisory,
+        highlight_evidence=smart_highlight_evidence(source, roi, result, support, config),
     )
     info["sha256"] = _digest(info)
     return info

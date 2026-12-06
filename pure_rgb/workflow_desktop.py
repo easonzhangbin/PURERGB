@@ -51,10 +51,10 @@ from .live_worker import EDITING_DOCUMENT_KEYS  # noqa: E402
 from .native import sha256  # noqa: E402
 from .native_headroom import (  # noqa: E402
     HEADROOM_CONTROL, HEADROOM_STRENGTH, headroom_selected, native_headroom_active,
-    native_headroom_strength, native_headroom_supported,
+    native_headroom_strength, native_headroom_supported, native_tonal_supported,
 )
 from .positive_post import HUE_SPEC, TEMPERATURE_SPEC  # noqa: E402
-from .professional_controls import PRINT_EXPOSURE_SPEC  # noqa: E402
+from .professional_controls import NATIVE_SPECS, PRINT_EXPOSURE_SPEC  # noqa: E402
 from .preview_ui import Canvas, Work, display_image, prepare_plugins  # noqa: E402
 from .tasks import Tasks  # noqa: E402
 from .workflow_glass import (  # noqa: E402
@@ -115,7 +115,8 @@ APPEARANCES = {"system": "跟随系统"}
 if not is_stable_package():
     APPEARANCES["obsidian"] = "曜石黑"
 APPEARANCE_PATH = Path("outputs/workflow-ui-state/appearance.json")
-_NATIVE_RENDER_UPDATE_LABELS = {"highlight": "高光", "print_exposure": "印相曝光"}
+_NATIVE_RENDER_UPDATE_LABELS = {"highlight": "高光", "print_exposure": "印相曝光", "tonal_exposure": "三区明度",
+                                "positive_curve": "正像亮度曲线"}
 _TONE_REPAIR_PENDING = "拖动预览 · 松手后应用已确认除尘"
 _TONE_REPAIR_SETTLING = "预览精化中 · 应用已确认除尘"
 
@@ -365,6 +366,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         from .workflow_preview_snapshot import PreviewSnapshotStore
 
         self.snapshot_store = PreviewSnapshotStore(self.live.directory / "display-snapshots")
+        from .workflow_retained_fit import RetainedFitStore
+
+        self.retained_fits = RetainedFitStore(self.project.workspace.root / "preview-cache" / "fit-v1")
         self.glass_report = dict(mode="pending", attached=False)
         self._apply_glass_palette()
         QApplication.styleHints().colorSchemeChanged.connect(self._apply_glass_palette)
@@ -566,6 +570,15 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 and self.display_target is not None and self.canvas.current is not None
                 and not self.canvas.split and not (lens and lens.active))
 
+    def _is_native_print_slider(self, slider):
+        photo = self.current_photo()
+        return bool(self.step == 3 and photo and photo["engine"] == "native" and photo["source_mode"] == "rgb"
+                    and not self.compare.isChecked() and slider.parentWidget() in (
+                        self.print_exposure, self.print_kelvin, self.contrast, self.headroom_strength,
+                        self.local_headroom, self.highlight_strength, *self.tonal_controls.values(),
+                        *self.split_grade_controls.values(),
+                    ))
+
     def begin_tone_drag(self, slider):
         photo = self.current_photo()
         if photo and photo["engine"] == "native" and slider is self.print_kelvin.slider:
@@ -575,6 +588,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self._tone_drag = slider
             self._tone_stroke += 1
             self.tone_settle_timer.stop()
+            # Once the final print proxy is visible, submit its refinement on the next event turn.
+            self.tone_settle_timer.setInterval(0 if self._is_native_print_slider(slider) else 300)
             self._tone_needs_settle = self._tone_settle_generation == self.token
             if self._tone_needs_settle:
                 # A newer stroke still owes the newest exact frame, but must
@@ -598,7 +613,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if self.closing:
             return
         pending_value = self.tone_preview_timer.isActive()
-        if self._tone_needs_settle or pending_value:
+        refining = self._tone_needs_settle or pending_value
+        if refining:
             self._tone_preview_generation = self.token
             self._tone_settle_generation = self.token
             self._tone_settle_full = self._tone_needs_settle
@@ -629,7 +645,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if immediate:
                 # Full panel layout can hold the canvas backing store on Cocoa.
                 # Give a pending final image priority, with a deadline if it never arrives.
-                self.tone_control_sync_timer.start(120 if self._tone_release_token == self.token else 24)
+                self.tone_control_sync_timer.start(250 if refining else 24)
             else:
                 self.sync_controls()
 
@@ -666,8 +682,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self._tone_release_token = None
         if token == self.token:
             self._refine_after_tone_drag()
-            if self._tone_sync_pending and self._tone_drag is None:
-                self.tone_control_sync_timer.start(24)
 
     def _refine_after_tone_drag(self):
         # Keep the last fast frame visible while giving a new stroke priority
@@ -737,8 +751,16 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
     def _tone_drag_edge(self, slider):
         engine = self.project.photo()["engine"]
+        control = slider.parentWidget() if isinstance(slider, QWidget) else None
+        if engine == "native" and (
+            control in self.tonal_controls.values()
+            or (isinstance(control, ScrubberControl) and control.objectName() in self.split_grade_controls)
+        ):
+            # Keep the print controls responsive while dragging; release refines the same recipe.
+            return 384
         if engine == "native" and slider in (
-            self.print_exposure.slider, self.headroom_strength.slider, self.highlight_strength.slider,
+            self.print_exposure.slider, self.headroom_strength.slider, self.local_headroom.slider,
+            self.highlight_strength.slider,
         ):
             return 448
         if engine == "nikon" and slider is self.fixed_strength.slider:
@@ -1035,7 +1057,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                    else saved_jobs.get(photo["id"]))
             if job:
                 queue.append((job["id"], photo["engine"]))
-        self.idle_scheduler.set_queue(queue)
+        # Start preparing the selected RAW soon after its saved image appears.
+        # Interaction cancels this timer; neighbouring frames retain the normal idle delay.
+        warm_current = queue and queue[0][1] is None and self._tone_drag is None
+        feedback = self.capture_feedback
+        if warm_current and feedback.key and (feedback.owner is not None or feedback.priming):
+            current_manifest = self.project.workspace.root / "runs" / queue[0][0] / "manifest.json"
+            warm_current = Path(feedback.key[0]) != current_manifest
+        self.idle_scheduler.set_queue(queue, first_delay_ms=120 if warm_current else None)
 
     def cancel_prefetch(self, item, generation):
         self.idle_cancelled.add(generation)
@@ -1043,6 +1072,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def prefetch_display(self, item, generation):
         if (
             self.closing or self.tasks.busy or self.live.active or self.live.pending
+            or self._tone_drag is not None or self._tone_settle_generation is not None
+            or self._tone_release_token is not None or self.base_display_pending
             or self.pool.activeThreadCount() or self.display_target is None
         ):
             self.idle_scheduler.user_activity()
@@ -1354,6 +1385,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self._straighten_line = None
         self._straighten_anchor = None
         self.canvas.detail_requested.connect(self.request_detail_preview)
+        self.canvas.detail_reused.connect(self.present_cached_detail)
         self.canvas.full_resolution_requested.connect(self.request_actual)
         self.canvas_stack.addWidget(self.canvas)
         self.selection = SelectionView()
@@ -1486,6 +1518,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
     def build_stage_0(self, layout):
         layout.addWidget(button("图片库…", self.open_image_library))
+        layout.addWidget(button("整卷预检…", self.open_roll_preflight))
         layout.addWidget(text("输入方式"))
         self.input_choice = QComboBox()
         self.input_choice.setAccessibleName("新素材输入方式")
@@ -1712,6 +1745,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             "默认使用 NegPy 完整原生测量。分区、非矩形选区与异常排除可在实验模式中选用。", True
         )
         body.addWidget(self.measurement_method_note)
+        self.meter_highlight_summary = text("", True)
+        body.addWidget(self.meter_highlight_summary)
+        self.meter_highlight_actions = self.add_metered_highlight_actions(body)
         self.shape_choice = QComboBox()
         self.shape_choice.setAccessibleName("测量选区形状")
         for value, name in (
@@ -1807,7 +1843,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         print_ev = PRINT_EXPOSURE_SPEC
         self.print_exposure = self.spin(
             layout, print_ev.title, print_ev.low, print_ev.high, print_ev.step, print_ev.default,
-            self.print_exposure_changed,
+            lambda value: self.native_print_control_changed(print_ev, value),
         )
         print_exposure_help = (
             "根据三张 RAW 的印相前密度计算亮度，输出编码前等比例调整 RGB，保留原有色彩。"
@@ -1827,10 +1863,46 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.exposure.label.setToolTip(exposure_help)
         self.exposure.slider.setToolTip(exposure_help)
         self.exposure.slider.setAccessibleDescription(exposure_help)
+        self.tonal_toggle = DisclosureButton("按明度调整", expanded=True)
+        layout.addWidget(self.tonal_toggle)
+        self.tonal_body = QWidget()
+        tonal_layout = QVBoxLayout(self.tonal_body)
+        tonal_layout.setContentsMargins(0, 0, 0, 0)
+        self.tonal_controls = {}
+        for key, name, example in (
+            ("shadow_ev", "暗部", "调节深色毛发或阴影里的物体。"),
+            ("midtone_ev", "中间调", "调节中等亮度的肤色、墙面或织物。"),
+            ("highlight_ev", "亮部", "调节明亮布料或天空的亮度。"),
+        ):
+            control = self.spin(
+                tonal_layout, name + "（EV）", -2, 2, 0.05, 0,
+                lambda value, field=key: self.tonal_exposure_changed(field, value),
+            )
+            help_text = example + "作用强度随像素明度平滑过渡，向右提亮，向左压暗。"
+            control.setToolTip(help_text)
+            control.label.setToolTip(help_text)
+            control.slider.setToolTip(help_text)
+            control.slider.setAccessibleDescription(help_text)
+            self.tonal_controls[key] = control
+        self.tonal_toggle.toggled.connect(self.tonal_body.setVisible)
+        layout.addWidget(self.tonal_body)
         self.contrast = ScrubberControl("反差", 50, 180, 1, 115)
         self.contrast_label = self.contrast.label
         self.contrast.valueChanged.connect(self.tone_changed)
         layout.addWidget(self.contrast)
+        self.split_grade_controls = {}
+        for spec in NATIVE_SPECS:
+            if spec.key not in ("exposure.shadow_grade", "exposure.highlight_grade"):
+                continue
+            control = self.spin(
+                layout, spec.title + "（R）", spec.low, spec.high, spec.step, spec.default,
+                lambda value, field=spec: self.native_print_control_changed(field, value),
+            )
+            control.setObjectName(spec.key)
+            help_text = "在整体 ISO-R 上调节这一段的印相反差。负值更硬，正值更柔和。"
+            control.setToolTip(help_text)
+            control.slider.setAccessibleDescription(help_text)
+            self.split_grade_controls[spec.key] = control
         self.paper = QComboBox()
         self.paper.setAccessibleName("印相相纸")
         self.paper.currentIndexChanged.connect(self.tone_changed)
@@ -1838,9 +1910,16 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         layout.addWidget(self.paper_label)
         self.paper_reset = add_parameter_reset(layout, self.paper, "neutral", "印相相纸")
         self.headroom_strength = self.spin(
-            layout, "高光找回强度（%）", 0, 100, 1, 0, self.headroom_strength_changed,
+            layout, "全图高光保留（%）", 0, 100, 1, 0, self.headroom_strength_changed,
         )
         self.headroom_strength.reset_button.clicked.connect(self.reset_legacy_highlight)
+        self.local_headroom = self.spin(
+            layout, "选区追加找回（%）", 0, 100, 1, 0,
+            lambda value: self.headroom_strength_changed(value, local=True),
+        )
+        self.local_headroom_note = text("", True)
+        layout.addWidget(self.local_headroom_note)
+        self.tone_highlight_actions = self.add_metered_highlight_actions(layout)
         self.color_box = QWidget()
         color_outer = QVBoxLayout(self.color_box)
         color_outer.setContentsMargins(0, 0, 0, 0)
@@ -1930,6 +2009,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         layout.addWidget(
             text("调整参数自动保存；打开除尘时自动准备当前完整版本，确认后回到工作台。", True)
         )
+        layout.addWidget(button("整卷预检…", self.open_roll_preflight))
         install_crop_panel(self, layout, 4)
         self.advanced_button(layout, 4, "细节、暗角与几何高级参数…")
         self.retouch_save = button("生成完整版本（可选）", self.save_version)
@@ -1939,6 +2019,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         layout.addWidget(text("TIFF · 16-bit · 嵌入实际 ICC"))
         self.export_note = text("请在照片列表选择要导出的照片", True)
         layout.addWidget(self.export_note)
+        self.export_engines_button = button("按照片选择导出版本…", self.choose_export_engines)
+        layout.addWidget(self.export_engines_button)
         self.export_directory = QLineEdit(
             str(self.project.workspace.root / "deliveries")
         )
@@ -2229,6 +2311,75 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         elif index == 3 and previous_stage != index:
             self.queue_idle_previews()
 
+    def add_metered_highlight_actions(self, layout):
+        row = QHBoxLayout()
+        apply = button("将识别高光用于找回", lambda: self.change_metered_highlight_scope(clear=False))
+        clear = button("取消限定", lambda: self.change_metered_highlight_scope(clear=True))
+        clear.setAccessibleName("取消识别高光的找回范围")
+        clear.setToolTip("取消选区追加找回，沿用全图高光保留。全图为零时可恢复先前启用的手动参考。")
+        row.addWidget(apply, 1)
+        row.addWidget(clear)
+        layout.addLayout(row)
+        apply.hide()
+        clear.hide()
+        return apply, clear
+
+    def change_metered_highlight_scope(self, *, clear):
+        if self.tasks.busy or not self.flush_advanced():
+            return
+        try:
+            if clear:
+                self.project.clear_metered_highlights()
+            else:
+                self.project.apply_metered_highlights()
+            self.sync_controls()
+            self.refresh_selection_preview()
+            self.request_preview()
+            self.status_message("已取消识别高光的找回范围。" if clear else
+                                "已将识别区域用于高光找回，可在「转换调色」调整强度。")
+        except (ValueError, OSError) as error:
+            self.error(error)
+
+    def sync_metered_highlights(self, photo, method, receipt):
+        visible = bool(photo and photo["engine"] == "native" and photo["source_mode"] == "rgb"
+                       and method in ("smart_zonal", "zonal"))
+        evidence = receipt.get("highlight_evidence") or {}
+        state = self.project.metered_highlight_state(receipt) if visible else "unavailable"
+        sampled = evidence.get("sample_count", 0)
+        found = evidence.get("highlight_count", 0)
+        summary = "在「画幅与测量」刷新测量预览，可查看当前选区的正片高光。"
+        if sampled:
+            summary = "当前选区未检出连续的正片高光。"
+            if found:
+                summary = (f"正片高光占有效采样的 {found / sampled:.1%}。"
+                           "紫色实线标示负片厚端的位置，黄色虚线标示异常候选。")
+                outlined = evidence.get("outlined_count", evidence["mapped_count"])
+                if outlined < found:
+                    summary += f" 紫线示意其中 {outlined:,} / {found:,} 个采样点。"
+                beyond = evidence["outside_dense_count"]
+                if beyond:
+                    summary += f" 有 {beyond:,} 个高光采样点在至少两路超出测量厚端。"
+        if state == "outdated":
+            summary += " 请核对当前测量后更新高光范围。"
+        self.meter_highlight_summary.setText(summary)
+        self.meter_highlight_summary.setToolTip(
+            "在负片薄端与厚端之间，至少两路接近厚端且空间连续的区域会被标出。"
+            "紫线用于定位。实际找回强度随负片密度和有效选区边缘平滑过渡。"
+            "越过厚端表示超出本次测量的密度范围。RAW 是否剪切需查看原始采集。"
+        )
+        self.meter_highlight_summary.setVisible(visible)
+        editable = visible and photo["initial_job"] and not self.tasks.busy
+        for apply, clear in (self.meter_highlight_actions, self.tone_highlight_actions):
+            apply.setVisible(visible)
+            apply.setText({"applied": "已将识别高光用于找回",
+                           "outdated": "更新高光找回范围"}.get(state, "将识别高光用于找回"))
+            apply.setEnabled(bool(editable and (state == "available" or
+                                                 state == "outdated" and evidence.get("regions"))))
+            apply.setToolTip(summary if not apply.isEnabled() else
+                             "将识别范围用于印相高光找回，可在「转换调色」调整强度。未记录在 RAW 中的细节无法恢复。")
+            clear.setVisible(visible and state in ("applied", "outdated"))
+            clear.setEnabled(bool(editable))
+
     def refresh_metering_status(self):
         photo = self.current_photo()
         if not photo:
@@ -2242,6 +2393,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         matches = bool(receipt and recipe.get("roi") == receipt.get("roi")
                        and spatial.get("metering") == receipt.get("metering")
                        and spatial.get("automatic_avoidance") == receipt.get("automatic"))
+        self.sync_metered_highlights(photo, recipe.get("measurement_method"), receipt if matches else {})
         smart = recipe.get("measurement_method") == "smart_zonal"
         experimental = recipe.get("measurement_method") == "zonal"
         note = ("实验分区测量：分区与排除支持供各色彩引擎共用。调整后自动更新正像。"
@@ -2374,8 +2526,15 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 control.setEnabled(ready and not busy)
             self.sync_photo_selection()
             if not photo:
+                self.sync_metered_highlights(None, None, {})
                 self.print_exposure.hide()
+                self.tonal_toggle.hide()
+                self.tonal_body.hide()
+                for control in self.split_grade_controls.values():
+                    control.hide()
                 self.headroom_strength.hide()
+                self.local_headroom.hide()
+                self.local_headroom_note.hide()
                 self.equipment_note.setText("选择 RAW 后读取器材与内嵌矫正参数。")
                 self.lens_correction_button.setChecked(False)
                 self.chromatic_button.setChecked(False)
@@ -2540,6 +2699,18 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 values = recipe.get("native_controls", {}).get("values", {})
                 self.print_exposure.setValue(values.get(print_ev.key, print_ev.default))
             self.exposure.setValue(recipe["exposure_ev"])
+            self.tonal_toggle.setVisible(not bw)
+            self.tonal_body.setVisible(not bw and self.tonal_toggle.isChecked())
+            self.tonal_body.setEnabled(ready and not busy)
+            source_tones = native and native_tonal_supported(recipe)
+            self.tonal_toggle.setText("按明度调整 · " + ("负片密度" if source_tones else "正像"))
+            self.tonal_toggle.setToolTip(
+                "在相纸映射前读取三色 RAW 的负片密度。降低亮部可展开原始素材仍有密度差的区域。"
+                if source_tones else "以当前色彩引擎输出的正像亮度区分暗部、中间调和亮部。"
+            )
+            common = recipe.get("common_positive_controls") or {}
+            for key, control in self.tonal_controls.items():
+                control.setValue(common.get(key, 0.0))
             self.contrast_label.setText(
                 "ISO-R 反差（低值更硬）" if native else "正像反差（18% 锚点）"
             )
@@ -2558,6 +2729,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 if native
                 else output.get("contrast", 1)
             )
+            print_values = recipe.get("native_controls", {}).get("values", {})
+            for key, control in self.split_grade_controls.items():
+                control.setVisible(native)
+                control.setEnabled(native and ready and not busy)
+                if native:
+                    control.setValue(print_values.get(key, 0))
             if native:
                 from .bw_recipe import bw_papers
                 from .professional_controls import native_papers
@@ -2567,16 +2744,45 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.paper.setVisible(native)
             self.paper_reset.setVisible(native)
             self.paper_label.setVisible(native)
-            headroom_route = native and not bw and uses_native_endpoints(recipe)
-            headroom_supported = headroom_route and native_headroom_supported(recipe)
+            area = recipe.get("metered_highlight_area")
+            metered_scope = bool(area)
+            zonal_print = recipe.get("measurement_method") == "zonal" and bool(recipe.get("native_spatial_controls"))
+            headroom_route = native and not bw and (metered_scope or uses_native_endpoints(recipe)
+                                                     or zonal_print or bool(recipe.get("zonal_global_headroom")))
+            offered_recipe = {**recipe, "zonal_global_headroom": True} if zonal_print else recipe
+            headroom_supported = headroom_route and native_headroom_supported(offered_recipe)
             legacy_highlight = headroom_supported and bool(recipe.get("highlight_controls")) and not headroom_selected(recipe)
             self.headroom_strength.setVisible(headroom_route)
             self.headroom_strength.setEnabled(ready and not busy and headroom_supported)
-            self.headroom_strength.setValue(native_headroom_strength(recipe) * 100)
+            strength = native_headroom_strength(recipe)
+            base = area.get("base_strength", 0.) if metered_scope else strength
+            self.headroom_strength.setValue(base * 100)
+            scoped = headroom_route and metered_scope
+            self.local_headroom.setVisible(scoped)
+            self.local_headroom_note.setVisible(scoped)
+            if scoped:
+                from .metered_highlights import metering_binding
+
+                current = area["binding"] == metering_binding(recipe)
+                self.local_headroom.setValue(strength * 100)
+                self.local_headroom.setEnabled(ready and not busy and headroom_supported and current and base < 1)
+                if not headroom_supported:
+                    note = "关闭扩散和反差遮罩后可使用负片高光映射。"
+                elif not current:
+                    note = "测量已变化，当前只用全图保留。重新识别并更新范围后可追加找回。"
+                elif base == 1:
+                    note = "全图高光保留已达 100%。降低全图强度后可在选区内追加找回。"
+                else:
+                    note = f"选区内最高找回 {base + (1 - base) * strength:.1%}，轮廓边缘平滑过渡。"
+                self.local_headroom_note.setText(note)
+                local_help = "用剩余的亮部映射幅度进一步展开选区层次。0% 只使用全图高光保留。"
+                self.local_headroom.setToolTip(local_help)
+                self.local_headroom.slider.setToolTip(local_help)
+                self.local_headroom.slider.setAccessibleDescription(local_help + note)
             if legacy_highlight:
                 self.headroom_strength.reset_button.setEnabled(True)
             headroom_help = (
-                "用相纸曲线之前的负片密度展开亮部，沿用当前印相的颜色。0% 为常规印相，100% 为最大找回强度。"
+                "用相纸曲线前的负片密度展开全图亮部，沿用当前印相颜色。RAW 采集时已丢失的细节无法恢复。"
                 if headroom_supported else
                 "分区、扩散或反差遮罩启用时暂不可用。"
             )
@@ -2594,8 +2800,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.fixed.setChecked(fixed > 0)
             self.fixed_strength.setValue((fixed or photo["fixed_last_strength"] or 0.5) * 100)
             self.fixed_strength.setEnabled(fixed > 0)
-            self.high_box.setVisible(native and not headroom_route)
-            self.high_box.setEnabled(native and not headroom_route)
+            manual_available = native and (not headroom_route or
+                (zonal_print and not metered_scope and not recipe.get("zonal_global_headroom")))
+            self.high_box.setVisible(manual_available)
+            self.high_box.setEnabled(manual_available)
             high = recipe.get("highlight_controls")
             self.highlight.setChecked(bool(high))
             self.highlight_strength.setValue(
@@ -3038,7 +3246,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.canvas_title.setToolTip("")
             self.set_preview_updating(False)
         self.sync_controls()
-        if photo and photo["initial_job"]:
+        if photo and photo["initial_job"] and not self.restore_retained_fit():
             job = self.project.saved_job()
             if job:
                 sample = self.project.workspace.sample(job)
@@ -3046,6 +3254,31 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if self.project.dirty():
                 self.preview_timer.start()
         self.schedule_import_preview()
+
+    def restore_retained_fit(self):
+        from .workflow_retained_fit import fit_key
+
+        if not self.retained_fits.root.is_dir():
+            return False
+        try:
+            recipe = self.project.recipe()
+            repair = self.project.repair_context(recipe=recipe)
+            context = self.preview_context(recipe=recipe, repair_plan=repair)
+            review = (self.step == 2 and context["engine"] == "native"
+                      and recipe.get("measurement_method") in ("zonal", "smart_zonal"))
+            key = fit_key(self.project.preview_base(), context, repair, self.native_fit_edge, review=review)
+        except (ValueError, OSError):
+            return False
+        frame = self.retained_fits.latest(key, review=review)
+        if frame is None:
+            return False
+        if (self.step == 2 and context["engine"] == "native"
+                and context["recipe"].get("measurement_method") in ("zonal", "smart_zonal")
+                and not frame["context"].get("review_zonal_highlights")):
+            return False
+        context.update(frame["context"], retained_fit=frame["key"], retained_metering=frame.get("metering"))
+        self.load_records(*frame["records"], context=context, reset=True, sample_step=frame["step"])
+        return True
 
     def import_preview_context(self):
         photo = self.current_photo()
@@ -3254,12 +3487,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.photo_select_all.setEnabled(bool(total))
         self.photo_select_none.setEnabled(bool(count))
         self.export_button.setText(f"导出所选 {count} 张" if count else "导出所选照片")
+        self.export_engines_button.setEnabled(bool(count) and not self.tasks.busy)
+        versions = sum(len(self.project.export_engines(photo)) for photo in selected)
         pending = sum(not photo["initial_job"] for photo in selected)
         self.export_button.setEnabled(bool(count) and not pending and not self.tasks.busy)
         self.export_note.setText(
             "请先在右侧照片列表选择要导出的照片。" if not count else
             f"已选 {count} 张，其中 {pending} 张尚未处理完成。" if pending else
-            f"将导出所选 {count} 张照片，采用各照片当前参数并自动生成完整 TIFF。"
+            f"已选 {count} 张照片，将按各引擎的配方导出 {versions} 份完整 TIFF。"
         )
 
     def input_extensions(self):
@@ -3295,6 +3530,21 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.input_choice.setCurrentIndex(self.input_choice.findData(source_mode))
         self.image_library_dialog.hide()
         self.import_paths(paths, source_mode, explicit_files=True)
+
+    def open_roll_preflight(self):
+        from .workflow_roll_preflight import RollPreflightDialog
+
+        if not self.project.photos:
+            self.status_message("先导入照片，再查看整卷预检。")
+            return
+        dialog = RollPreflightDialog(self)
+        if dialog.exec() and dialog.selected_photo_id is not None:
+            for index in range(self.photo_list.count()):
+                item = self.photo_list.item(index)
+                if item.data(Qt.ItemDataRole.UserRole) == dialog.selected_photo_id:
+                    self.photo_list.setCurrentItem(item)
+                    break
+        dialog.deleteLater()
 
     def open_rgb_balance(self):
         if not RGB_LIGHT_BALANCE_ENABLED:
@@ -3586,22 +3836,42 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.sync_tone_controls()
         self.schedule_tone_preview()
 
-    def print_exposure_changed(self, value):
+    def tonal_exposure_changed(self, key, value):
+        photo = self.current_photo()
+        if self.loading or self.tasks.busy or not photo or not photo["initial_job"] or photo["source_mode"] == "bw":
+            return
+        if not self.flush_advanced():
+            self.sync_controls()
+            return
+        recipe = self.project.recipe()
+        document = recipe.setdefault("common_positive_controls", {"version": 1, "enabled": True})
+        if value:
+            document[key] = value
+        else:
+            document.pop(key, None)
+            if not any(document.get(k) for k in (*self.tonal_controls, "highlight", "shadow", "tone")):
+                recipe.pop("common_positive_controls")
+        self.project.set_recipe(recipe, label="调整" + self.tonal_controls[key].label.text())
+        self.sync_tone_controls()
+        self.schedule_tone_preview()
+
+    def native_print_control_changed(self, spec, value):
         photo = self.current_photo()
         if (self.loading or self.tasks.busy or not photo or not photo["initial_job"]
-                or photo["engine"] != "native" or photo["source_mode"] != "rgb"):
+                or photo["engine"] != "native"
+                or (spec == PRINT_EXPOSURE_SPEC and photo["source_mode"] != "rgb")):
             return
         if not self.flush_advanced():
             self.sync_controls()
             return
         recipe = self.project.recipe()
         fields = recipe.setdefault("native_controls", dict(version=1, values={}))["values"]
-        fields[PRINT_EXPOSURE_SPEC.key] = value
-        self.project.set_recipe(recipe, label="调整印相曝光")
+        fields[spec.key] = value
+        self.project.set_recipe(recipe, label="调整" + spec.title.split("（")[0])
         self.sync_tone_controls()
         self.schedule_tone_preview()
 
-    def headroom_strength_changed(self, value):
+    def headroom_strength_changed(self, value, *, local=False):
         photo = self.current_photo()
         if (self.loading or self.tasks.busy or not photo or not photo["initial_job"]
                 or photo["engine"] != "native" or photo["source_mode"] != "rgb"):
@@ -3610,14 +3880,23 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.sync_controls()
             return
         recipe = self.project.recipe()
+        if (not local and not recipe.get("metered_highlight_area")
+                and recipe.get("measurement_method") == "zonal" and recipe.get("native_spatial_controls")):
+            recipe["zonal_global_headroom"] = True
         if not native_headroom_supported(recipe):
             self.sync_controls()
             return
-        values = recipe.setdefault("native_controls", dict(version=1, values={}))["values"]
-        values.pop(HEADROOM_CONTROL, None)
-        values[HEADROOM_STRENGTH] = value / 100
+        area = recipe.get("metered_highlight_area")
+        if local and (not area or not self.local_headroom.isEnabled()):
+            return
+        if area and not local:
+            area["base_strength"] = value / 100
+        else:
+            values = recipe.setdefault("native_controls", dict(version=1, values={}))["values"]
+            values.pop(HEADROOM_CONTROL, None)
+            values[HEADROOM_STRENGTH] = value / 100
         try:
-            self.project.set_recipe(recipe, label="调整高光找回强度")
+            self.project.set_recipe(recipe, label="调整选区追加找回" if local else "调整全图高光保留")
         except (ValueError, OSError) as error:
             self.error(error)
             self.sync_controls()
@@ -4072,16 +4351,20 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             overlays.extend((dict(type="rectangle", bounds=roi), color) for roi in automatic.get("candidate_exclusions", []))
             if role != "inspect" and recipe.get("measurement_method") in ("zonal", "smart_zonal"):
                 grid = (recipe.get("roi") or photo["analysis_roi"], meter, applied)
-            from .metering_hover_v45 import build_metering_hover
+            from .metering_hover_v45 import METERED_HIGHLIGHT_COLOR, build_metering_hover
 
             shown = self.shown_context or {}
-            self.selection.set_hover_model(build_metering_hover(
+            hover = build_metering_hover(
                 recipe, receipt,
                 shown.get("recipe") if shown.get("photo") == photo["id"] else None,
                 recipe.get("roi") or photo["analysis_roi"], photo["protected_rois"],
                 show_grid=role != "inspect" and recipe.get("measurement_method") in ("zonal", "smart_zonal"),
                 review_grid=role == "meter_grid" and recipe.get("measurement_method") in ("zonal", "smart_zonal"),
-            ))
+            )
+            self.selection.set_hover_model(hover)
+            highlights = [(region["shape"], METERED_HIGHLIGHT_COLOR) for region in hover["regions"]
+                          if region["kind"] == "metered_highlight"]
+            overlays = highlights + overlays
             if role == "meter_grid":
                 self.select_meter_zone()
         elif role == "crop" and recipe.get("output_roi"):
@@ -4717,7 +5000,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.job_saved.emit(request["id"])
             elif action == "export_batch":
                 report = result["report"]
-                message = f"导出完成：{len(report['saved'])} 张；失败 {len(report['errors'])} 张。"
+                message = f"已导出 {len(report['saved'])} 份 TIFF，失败 {len(report['errors'])} 份。"
                 if report["errors"]:
                     from .workflow_exports import remaining_export_items
 
@@ -4907,6 +5190,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     and current["engine"] == context["engine"]
                     and current["recipe_sha256"] == context["recipe_sha256"]
                     and current.get("repair_plan_sha256") == context.get("repair_plan_sha256"))
+
+    def present_cached_detail(self):
+        if self.detail_contexts.get(self.token):
+            self.preview_activity.finish(self.token, message="高清预览已更新")
+            self.token += 1
+            self.live.invalidate(self.token)
+        self.set_preview_updating(False)
+        self.status_message("当前可见区域的清晰预览已更新")
 
     def request_detail_preview(self, view, *, refine=False):
         request_id = view["request_id"]
@@ -5140,6 +5431,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if not warm_tone:
                 self.mark_preview_pending(clear_detail=not full)
             self.preview_contexts[self.token] = self.preview_context(recipe=recipe, repair_plan=repair)
+            if not full and interactive_edge is None and not engine_proxy and hasattr(self, "retained_fits"):
+                from .workflow_retained_fit import fit_key
+
+                fit_context = self.preview_contexts[self.token]
+                review = (self.step == 2 and photo["engine"] == "native" and not tone_edit
+                          and recipe.get("measurement_method") in ("zonal", "smart_zonal"))
+                base_key = fit_key(manifest, fit_context, repair, self.native_fit_edge, review=review)
+                fit_context["fit_cache_key"] = self.retained_fits.variant(base_key, tone_edit)
             if engine_proxy:
                 self.preview_contexts[self.token]["engine_proxy"] = True
             elif tone_edit:
@@ -5168,11 +5467,16 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 **({"defer_reference": True} if not full and interactive_edge is None
                    and (repair is None or repaired_native_fit)
                    and not self.compare.isChecked() else {}),
+                **({"review_zonal_highlights": True} if self.step == 2 and photo["engine"] == "native"
+                   and interactive_edge is None and not full and not tone_edit
+                   and recipe.get("measurement_method") in ("zonal", "smart_zonal") else {}),
                 **({"metering_edit": True} if interactive_edge is not None and not engine_proxy and self.step == 2
                    and photo["engine"] == "native" else {}),
                 **({"fit_edge": fit_edge} if fit_edge is not None else {}),
                 repair_plan=repair,
             )
+            if request.get("review_zonal_highlights"):
+                self.preview_contexts[self.token]["review_zonal_highlights"] = True
             if not self.capture_feedback.submit(request):
                 self.live.submit(request)
         except Exception as error:
@@ -5348,11 +5652,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if context is not None and temporary and temporary.get("reference_deferred") is True:
             context["reference_deferred"] = True
         reference_deferred = (context or {}).get("reference_deferred") is True
+        retained = (context or {}).get("retained_fit")
         output_size = (context or {}).get("output_size")
-        if not temporary and not display_only and current.get("shape"):
+        if not temporary and not retained and not display_only and current.get("shape"):
             output_size = [current["shape"][1], current["shape"][0]]
             context["output_size"] = output_size
-        if not temporary and not display_only and self.current_photo():
+        if not temporary and not retained and not display_only and self.current_photo():
             initial = self.current_photo()["initial_job"]
             job = self.project.saved_job() or (self.project.workspace.job(initial) if initial else None)
             if job:
@@ -5409,7 +5714,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             source_step = 1
             current.pop("display_source_step", None)
             reference.pop("display_source_step", None)
-        if (not temporary and not display_only and sample_step == 1
+        if (not temporary and not retained and not display_only and sample_step == 1
                 and not self.pending_actual):
             fit_step = saved_display_source_step(current)
             if fit_step is not None:
@@ -5420,14 +5725,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         icc = self.display_icc
         target, proof = self.display_target, self.proof_space
         want_scopes = hasattr(self, "scope_panel")
-        defer_scopes = bool(temporary and ((context or {}).get("tone_edit") or reference_deferred) and want_scopes)
+        defer_scopes = bool(want_scopes and (retained or (temporary and ((context or {}).get("tone_edit") or reference_deferred))))
         worker_directory = getattr(self.live, "directory", None) if temporary else None
-        from .preview_fit_transport import FIT_TRANSPORT
-
-        repaint_settled_fit = bool(temporary and (context or {}).get("settled_drag") and not display_only
-                                   and self.canvas.fit_mode and not self.canvas.split
-                                   and all(record.get("transport") == FIT_TRANSPORT
-                                           for record in (current, reference)))
+        repaint_settled_fit = bool(temporary and (context or {}).get("settled_drag")
+                                   and not display_only and self.canvas.fit_mode and not self.canvas.split)
         if target is None and (source_step > 1 or want_scopes or current.get("transport")):
             # Explicit sRGB test mode and initial ICC discovery must also avoid
             # full-frame float64 conversion of a 96MP saved image.
@@ -5456,10 +5757,13 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             prepared = lease
             try:
                 metering = read_preview_metering(temporary) if temporary else None
+                if retained and not display_only and context.get("retained_metering"):
+                    metering = self.retained_fits.metering(retained, context["retained_metering"])
                 if prepared is None:
                     prepared = self.snapshot_store.prepare(
                         current, reference, context, sample_step,
                         own_files=bool(temporary), worker_directory=worker_directory,
+                        **({"pin_files": True} if retained else {}),
                     )
                 eager_scopes = want_scopes and not defer_scopes
                 current_result = displayed(prepared.current, include_scopes=eager_scopes)
@@ -5493,7 +5797,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if len(images) > 4 and images[4] is not None:
                 try:
                     self.project.remember_preview_metering(context["recipe"], images[4])
-                    self.refresh_metering_status()
                 except (ValueError, OSError) as error:
                     if prepared:
                         prepared.release()
@@ -5534,8 +5837,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.pending_actual = False
                 self.canvas.actual()
             if not display_only:
-                self.current_record = current if not temporary else None
-                if not temporary:
+                self.current_record = current if not (temporary or retained) else None
+                if not (temporary or retained):
                     self.last_display_records = (current, reference, sample_step)
             self.shown_context = context
             self.shown_display = (display_revision, proof)
@@ -5545,6 +5848,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self._sync_comparison()
             if repaint_settled_fit:
                 self.canvas.repaint()
+                if self._tone_sync_pending and self._tone_drag is None:
+                    self.tone_control_sync_timer.start(0)
+            if len(images) > 4 and images[4] is not None:
+                self.refresh_metering_status()
             if want_scopes:
                 if defer_scopes and published:
                     scope_lease = self.snapshot_store.acquire()
@@ -5591,6 +5898,24 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     and (matches or not (self.live.active or self.live.pending))):
                 self.set_preview_updating(False)
             self.image_presented.emit()
+            if matches and retained and not display_only:
+                diagnostic_event("retained_fit_presented", photo=context["photo"], engine=context["engine"],
+                                 sample_step=sample_step, packet_sha256=current["sha256"])
+            if matches and temporary and published and context.get("fit_cache_key"):
+                archive_lease = self.snapshot_store.acquire()
+                if archive_lease is not None and archive_lease.entry is not prepared.entry:
+                    archive_lease.release()
+                    archive_lease = None
+                if archive_lease is not None:
+                    meter_to_keep = images[4] if len(images) > 4 and images[4] is not None else temporary.get("metering_receipt")
+
+                    def archive_fit():
+                        try:
+                            self.retained_fits.save(context["fit_cache_key"], archive_lease, meter_to_keep)
+                        finally:
+                            archive_lease.release()
+
+                    self.idle_pool.start(Work(result_token, archive_fit))
             if matches and temporary and temporary.get("capture_binding"):
                 self.capture_feedback.warm_displayed_base(temporary["capture_binding"], context)
             self.queue_idle_previews()
@@ -5605,7 +5930,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.base_display_pending = None
             if (display_serial == self.display_serial and display_revision == self.display_revision
                     and owns_activity()):
-                self.base_display_failed(result_token, message)
+                if retained and not display_only:
+                    self.retained_fits.discard(retained)
+                    self.request_preview()
+                else:
+                    self.base_display_failed(result_token, message)
         work.signals.failed.connect(failed)
         def abandon():
             if self.base_display_pending == (display_serial, token):
@@ -5700,6 +6029,20 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.canvas.refresh_detail_comparison()
         self.canvas.update()
         self._request_comparison()
+
+    def choose_export_engines(self):
+        from .workflow_export_dialog import ExportEnginesDialog
+
+        photos = [self.project.photo(key) for key in self.project.selected_photo_ids()]
+        if not photos or self.tasks.busy:
+            return
+        dialog = ExportEnginesDialog(photos, self)
+        if dialog.exec():
+            try:
+                self.project.set_export_engines(dialog.choices())
+                self.sync_photo_selection()
+            except (OSError, ValueError) as error:
+                self.error(error)
 
     def choose_export_directory(self):
         path = QFileDialog.getExistingDirectory(

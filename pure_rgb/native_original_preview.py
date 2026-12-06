@@ -13,13 +13,25 @@ from .measurement_method import smart_support_requested, uses_native_endpoints
 
 _METER_PROXY_MAX_EDGE = 768
 _HIGHLIGHT_DRAG_MAX_EDGE = 704
+_HIGHLIGHT_PAIR_DRAG_PIXELS = 256 * 224
+
+
+def _highlight_pair_step(size, fit_step, edge):
+    """Bound both new prints by pixel count, keeping wide strips legible."""
+    width, height = size
+    limit = min(edge, _HIGHLIGHT_DRAG_MAX_EDGE)
+    factor = (max(size) + limit * fit_step - 1) // (limit * fit_step)
+    stride = fit_step * factor
+    while len(range(0, width, stride)) * len(range(0, height, stride)) > _HIGHLIGHT_PAIR_DRAG_PIXELS:
+        stride += 1
+    return stride
 
 
 class _SampleForDisplay(DarkroomEngine):
     """Keep full support through the last source-dependent stage."""
 
     def __init__(self, rectangle, step, stage, preview_cache, *, process=None, finer_key=None,
-                 companion_grid=None, point_print_lab=None, headroom=None, retained_grid=None):
+                 companion_grid=None, point_print_lab=None, headroom=None, retained_grid=None, metered_area=None):
         super().__init__()
         self.rectangle = rectangle
         self.step = step
@@ -39,6 +51,7 @@ class _SampleForDisplay(DarkroomEngine):
         self.print_tile = None
         self.normalize_tile = False
         self.headroom = headroom
+        self.metered_area = metered_area
 
     def _normalize_source(self, img, context):
         import negpy_core
@@ -167,8 +180,20 @@ class _SampleForDisplay(DarkroomEngine):
             if self.headroom is None:
                 render_print = processor_fn
             else:
-                def render_print(pixels, ctx):
-                    return self.headroom.render(pixels, ctx, processor_fn)
+                def render_print(pixels, ctx, *, origin=None):
+                    mask = None
+                    if self.metered_area is not None:
+                        from .metered_highlights import scope_weights
+                        full = self.preview_cache.certificate.source.shape
+                        if origin is not None:
+                            x, y = origin
+                            rect = (x, y, x + pixels.shape[1], y + pixels.shape[0])
+                            mask = scope_weights(self.metered_area, full, rect)
+                        elif self.stage == "base":
+                            mask = scope_weights(self.metered_area, full, self.rectangle, self.step)
+                        else:
+                            mask = scope_weights(self.metered_area, full)
+                    return self.headroom.render(pixels, ctx, processor_fn, mask)
 
             if self.lab_schedule is not None:
                 # This path admits only pointwise print with no intervening
@@ -186,10 +211,11 @@ class _SampleForDisplay(DarkroomEngine):
                 if self.print_tile is None:
                     samples = sample_lab_grids(img, config, processor_fn, context, self._grids(), check=check)
                 else:
-                    def print_and_lab(tile, ctx):
+                    def print_and_lab(tile, ctx, origin):
                         if self.normalize_tile:
                             tile = self._normalize_source(tile, ctx)
-                        return processor_fn(self.print_tile(tile, ctx), ctx)
+                        printed = self.print_tile(tile, ctx, origin=origin) if self.headroom else self.print_tile(tile, ctx)
+                        return processor_fn(printed, ctx)
 
                     samples = self.lab_schedule.render(img, print_and_lab, context, check=check, fused=True)
                 if samples is not None:
@@ -222,7 +248,7 @@ class _SampleForDisplay(DarkroomEngine):
 
 
 def _render_sample(cache, config, export, rectangle, step, stage, *, finer_key=None,
-                   companion_grid=None, retained_grid=None, headroom=None, print_ev=0.0):
+                   companion_grid=None, retained_grid=None, headroom=None, print_ev=0.0, metered_area=None, tonal_evs=None):
     """Keep the display grid in the original SDK working transfer function."""
     from negpy.features.geometry.models import GeometryConfig
 
@@ -240,17 +266,18 @@ def _render_sample(cache, config, export, rectangle, step, stage, *, finer_key=N
         if point_c41_supported(replace(config, lab=point_lab)):
             point_print_lab = config.lab
     headroom_renderer = None
+    base_strength = metered_area.get("base_strength", 0.) if metered_area else 0.
     if print_ev:
         from .native_headroom import NativePrintExposure
 
-        headroom_renderer = NativePrintExposure(config, print_ev, strength=headroom or 0)
-    elif headroom is not None:
+        headroom_renderer = NativePrintExposure(config, print_ev, strength=headroom or 0, base_strength=base_strength, tonal_evs=tonal_evs)
+    elif headroom is not None or tonal_evs:
         from .native_headroom import NativeHeadroom
 
-        headroom_renderer = NativeHeadroom(headroom)
+        headroom_renderer = NativeHeadroom(headroom or 0., base_strength=base_strength, tonal_evs=tonal_evs)
     engine = _SampleForDisplay(rectangle, step, stage, cache, process=process,
                               finer_key=finer_key, companion_grid=companion_grid,
-                              point_print_lab=point_print_lab, headroom=headroom_renderer, retained_grid=retained_grid)
+                              point_print_lab=point_print_lab, headroom=headroom_renderer, retained_grid=retained_grid, metered_area=metered_area)
     original_engine = processor.engine_cpu
     processor.engine_cpu = engine
     try:
@@ -333,7 +360,7 @@ def _meter_drag_changes_process(cache, config):
 
 
 def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge,
-                       *, capture=None, headroom=None, print_ev=0., base_only=False):
+                       *, capture=None, headroom=None, print_ev=0., base_only=False, area=None, tonal_evs=None):
     """Run the NegPy meter on a bounded area-resampled source during a meter drag."""
     import negpy_core
     from negpy.domain.interfaces import PipelineContext
@@ -389,7 +416,7 @@ def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, e
 
     export = native_export_settings(config)
     proxy_config = original_config(replace(config, export=export), roi, proxy.shape)
-    base_key = (calculate_config_hash(proxy_config), tuple(rectangle), step, headroom, print_ev) if capture else None
+    base_key = (calculate_config_hash(proxy_config), tuple(rectangle), step, headroom, print_ev, area, tonal_evs) if capture else None
     if capture is not None and capture.base_key == base_key and capture.base is not None:
         pixels, icc = capture.base
     else:
@@ -399,10 +426,11 @@ def _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, e
             cam_xyz=cam_xyz, camera_wb=camera_wb,
         )
         with span("native_meter_proxy_render", source_shape=list(proxy.shape)):
-            if headroom is not None or print_ev:
+            if headroom is not None or print_ev or tonal_evs:
                 from .native_headroom import native_headroom_engine
 
-                with native_headroom_engine(processor, strength=headroom or 0., print_ev=print_ev) as engine:
+                with native_headroom_engine(processor, strength=headroom or 0., print_ev=print_ev,
+                                            area=area, proxy_shape=proxy.shape, tonal_evs=tonal_evs) as engine:
                     image = engine.process(proxy, proxy_config, digest, context)
             else:
                 image = DarkroomEngine().process(proxy, proxy_config, digest, context)
@@ -579,15 +607,17 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     film = recipe.get("native_film") if mode == "native" else None
     if film and film["strength"] == 0:
         film = None
-    from .native_headroom import native_headroom_active, native_headroom_strength, native_local_highlight
+    from .native_headroom import native_headroom_active, metered_headroom, native_local_highlight, native_tonal_evs
     from .professional_controls import native_print_ev
 
+    tonal_evs = native_tonal_evs(recipe) if mode == "native" else None
     headroom = mode == "native" and native_headroom_active(recipe)
     print_ev = native_print_ev(recipe) if mode == "native" else 0.0
-    headroom_strength = native_headroom_strength(recipe) if headroom else None
+    area, headroom_strength = metered_headroom(recipe) if headroom else (None, None)
+    old_area = area and area["version"] == 1
     highlight = native_local_highlight(recipe) if mode == "native" else None
     point = recipe.get("native_float_controls") if mode == "native" else None
-    if (film and not (highlight or headroom or print_ev)) or (point and not highlight):
+    if (film and not (highlight or headroom or print_ev or tonal_evs)) or (point and not highlight):
         return None
     if flex and set(recipe.get("engine_controls", {}).get(mode, {}).get("values", {})) - {
         "curve_contrast", "curve_offset"
@@ -683,9 +713,9 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
                     and edge is not None and (approximate or stage == "base"))
 
     masked = smart_support_requested(recipe)
-    if (not masked and cache.certificate is None and getattr(owner, "path", None) is not None
+    if (not masked and not old_area and cache.certificate is None and getattr(owner, "path", None) is not None
             and native_tone and edge and edge <= _METER_PROXY_MAX_EDGE
-            and viewport is None and not locator and not highlight and not film
+            and viewport is None and not locator and not highlight
             and (request.get("repair_plan") is None or repair_proxy)):
         from negpy.domain.models import WorkspaceConfig
         from .density_preview_v44 import pristine_source_config
@@ -699,9 +729,13 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
             base = pristine_source_config(WorkspaceConfig.from_flat_dict(deepcopy(doc)))
             config = native_config(replace(base, exposure=replace(base.exposure, paper_profile=recipe["paper"])),
                                    controls)
+            if film:
+                from .film_profiles import film_config
+
+                config = film_config(config, film)
             drag = _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge,
                                       capture=cache.cold_capture, headroom=headroom_strength, print_ev=print_ev,
-                                      base_only=base_only)
+                                      base_only=base_only, area=area, tonal_evs=tonal_evs)
             if drag is not None:
                 return drag
 
@@ -720,10 +754,16 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
         # once. The reference meter is bound to the same film configuration.
         config = film_config(config, film)
     smart_window = None
-    if masked:
+    if masked or old_area:
         config, smart_window = cache.smart_render_config(config, roi, recipe)
     else:
         config = original_config(config, roi, shape)
+    if old_area:
+        from .metered_highlights import upgraded_area
+
+        bounds = {"log_dense": smart_window.log_dense, "log_thin": smart_window.log_thin}
+        review = cache.smart_review_receipt(recipe, roi, bounds, smart_window, config, interactive=False)
+        area = upgraded_area(area, review["highlight_evidence"])
     finer_key = None
     interactive = engine_proxy or alternate_drag
     if (edge and native_tone and viewport is None
@@ -740,14 +780,14 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
                 step *= factor
                 phase = oriented_source_sample_roi(rectangle, direction, step)
     if (not masked and edge and edge <= _METER_PROXY_MAX_EDGE and native_tone and viewport is None
-            and not interactive and not highlight and not headroom and not print_ev
+            and not interactive and not highlight and not headroom and not print_ev and not tonal_evs
             and (request.get("metering_edit") is True or not cache.original_meter_values
                  or _meter_drag_changes_process(cache, config))):
         drag = _render_meter_drag(owner, request, recipe, cache, config, rectangle, size, edge)
         if drag is not None:
             return drag
     if (edge and native_tone and viewport is None and not interactive
-            and (approximate or stage == "base") and (not highlight or repair_proxy)):
+            and (approximate or stage == "base") and not highlight):
         # A dense or uncached Fit grid must not hold up the first edited frame.
         step *= max(1, (max(size) + edge * step - 1) // (edge * step))
         phase = oriented_source_sample_roi(rectangle, direction, step)
@@ -760,32 +800,51 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     native_rect, native_step = fit_grid if flex else screen_grid
     sample_identity = ["native-original", cache.certificate.sha256, exposure_models.TARGETS_REVISION]
     if headroom:
-        sample_identity.extend(("native-headroom", headroom_strength))
+        sample_identity.extend(("native-headroom", headroom_strength, area))
+    if tonal_evs:
+        sample_identity.extend(("native-density-tonal-ev-v2", tonal_evs))
     if print_ev:
         sample_identity.extend(("native-print-exposure", print_ev))
-    key = _key([*sample_identity, native_rect, native_step, config.to_dict(), stage])
     # The quick engine frame must leave reusable exact renders available for
     # the following refinement.
     samples = cache.engine_proxy_samples if engine_proxy or alternate_drag else cache.samples
-    # Reuse an exact sample when both sides of a requested highlight blend
-    # are ready. A cached baseline alone would still require full-grid Lab
-    # for the reference and give the two sides different neighbourhoods.
-    exact = samples.get(key)
-    if exact is None and viewport_proxy:
-        exact = cache.native_transient_samples.get(key)
-    if approximate and exact is not None:
-        approximate = bool(highlight and not _matching_highlight_reference(exact, highlight))
-    if approximate:
-        # Keep SDK metering on the full source. Only the screen's chroma
-        # denoise and fixed-mask USM operate at the reduced pixel scale.
-        config = replace(config, lab=replace(config.lab,
-            chroma_denoise=config.lab.chroma_denoise / native_step,
-            sharpen_radius=config.lab.sharpen_radius / native_step))
-        stage = "base"
-        # The reference and baseline must share the CPU Lab and tone path.
+
+    def grid_settings(rect, stride):
+        identity = [*sample_identity, rect, stride]
+        key = _key([*identity, config.to_dict(), stage])
+        exact = samples.get(key)
+        if exact is None and viewport_proxy:
+            exact = cache.native_transient_samples.get(key)
+        if not approximate or (exact is not None
+                               and (not highlight or _matching_highlight_reference(exact, highlight))):
+            return key, config, stage, False
+        # Keep full-source metering. Both prints use the same neighbourhood
+        # for screen-scale denoise and USM, and the same CPU highlight path.
+        scaled = replace(config, lab=replace(config.lab,
+            chroma_denoise=config.lab.chroma_denoise / stride,
+            sharpen_radius=config.lab.sharpen_radius / stride))
         backend = ["highlight-cpu"] if highlight else []
-        key = _key([*sample_identity, native_rect, native_step, config.to_dict(), stage, *backend])
-    if (mode == "native" and (viewport is not None or (approximate and native_tone))
+        return _key([*identity, scaled.to_dict(), "base", *backend]), scaled, "base", True
+
+    grid = grid_settings(native_rect, native_step)
+    if highlight and edge and native_tone and viewport is None and (approximate or stage == "base"):
+        fit_key, _, _, fit_approximate = grid
+        fit = samples.get(fit_key)
+        if fit is None and fit_approximate:
+            fit = cache.native_transient_samples.get(fit_key)
+        if not _matching_highlight_reference(fit, highlight):
+            # A new exposure or reference needs two prints. Render both directly
+            # on one bounded source grid. An already complete Fit pair can be
+            # sampled without re-rendering either print (below).
+            stride = _highlight_pair_step(size, step, edge)
+            if stride != step:
+                step = stride
+                phase = oriented_source_sample_roi(rectangle, direction, step)
+                native_rect, native_step = phase, step
+                grid = grid_settings(native_rect, native_step)
+            interactive = True
+    key, config, stage, approximate = grid
+    if (mode == "native" and (viewport is not None or (approximate and native_tone) or (interactive and highlight))
             and key not in samples):
         # Keep frequent reduced-scale edits and moving 100% tiles from
         # evicting exact Fit grids used when returning to the full view.
@@ -796,7 +855,7 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
 
         _configuration(config, export, bounds_override=None, film=film)
     prefer_metal = False
-    if approximate and mode == "native" and not highlight and not headroom and not print_ev:
+    if approximate and mode == "native" and not highlight and not headroom and not print_ev and not tonal_evs:
         from .native_metal_preview import metal_tone_allowed
 
         prefer_metal = metal_tone_allowed(config, native_rect, native_step, controls)
@@ -858,7 +917,8 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
             if prefer_metal
             else _render_sample(cache, config, export, native_rect, native_step, stage,
                                 finer_key=finer_key, companion_grid=companion_grid, retained_grid=retained_grid,
-                                headroom=headroom_strength, print_ev=print_ev)
+                                headroom=headroom_strength, print_ev=print_ev, metered_area=area if headroom_strength else None,
+                                tonal_evs=tonal_evs)
         )
         companion_sample = cached.pop("companion", None)
         if companion_sample is not None:
@@ -980,6 +1040,8 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     )
     if approximate:
         cache.last_receipt["native_tone_backend"] = cached["tone_backend"]
+    if tonal_evs:
+        cache.last_receipt["native_tonal_exposure"] = cached["native_headroom"]["tonal_exposure"]
     if headroom:
         cache.last_receipt["native_headroom"] = cached["native_headroom"]
     if print_ev:

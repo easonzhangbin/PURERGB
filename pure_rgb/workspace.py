@@ -113,6 +113,8 @@ def checked_recipe(recipe, *, verify_resources=True):
         "density",
         "density_metering",
         "smart_metering",
+        "metered_highlight_area",
+        "zonal_global_headroom",
         "measurement_method",
         "paper",
         "exposure_ev",
@@ -143,6 +145,11 @@ def checked_recipe(recipe, *, verify_resources=True):
         "registration_check",
     }:
         raise ValueError("配方包含未支持字段")
+    if "zonal_global_headroom" in result and result["zonal_global_headroom"] is not True:
+        raise ValueError("实验分区全图高光保留标记无效")
+    if "metered_highlight_area" in result:
+        from .metered_highlights import checked_area
+        result["metered_highlight_area"] = checked_area(result["metered_highlight_area"])
     if "flatfield_strength" in result:
         strength = result["flatfield_strength"]
         if (
@@ -388,24 +395,26 @@ def output_rectangle(recipe, analysis_roi, shape):
     return list(rectangle)
 
 
-def freeze_render_request(recipe):
+def freeze_render_request(recipe, *, file_hash=None):
     """Bind a detached render recipe to source hashes without queuing a job."""
     from .bw_recipe import is_bw_recipe
 
+    if file_hash is None:
+        file_hash = sha256
     recipe = deepcopy(recipe)
     if not is_bw_recipe(recipe):
         recipe.setdefault("cool_tone", "soft-shoulder")
     recipe = checked_recipe(recipe)
     roles = ("BW",) if is_bw_recipe(recipe) else "RGB"
     inputs = [
-        {"role": role, "path": path, "sha256": sha256(path)}
+        {"role": role, "path": path, "sha256": file_hash(path)}
         for role, path in zip(roles, recipe["raw"])
     ]
     calibration = None
     if recipe["flatfield"]:
         path = str(Path(recipe["flatfield"]).resolve(strict=True))
         recipe["flatfield"] = path
-        calibration = {"path": path, "sha256": sha256(path)}
+        calibration = {"path": path, "sha256": file_hash(path)}
     return dict(recipe=recipe, inputs=inputs, calibration=calibration, repairs=[])
 
 
@@ -463,7 +472,7 @@ class Workspace:
         job.update(state=state, **details)
         self.save()
 
-    def sample(self, job):
+    def completed_manifest(self, job):
         if job["state"] != "complete":
             raise ValueError("任务尚未完成")
         directory = self.root / "runs" / job["id"]
@@ -475,9 +484,13 @@ class Workspace:
             != checked_recipe(job["recipe"], verify_resources=False)
         ):
             raise ValueError("任务清单与冻结配方不一致")
+        return manifest
+
+    def sample(self, job):
+        manifest = self.completed_manifest(job)
         return Sample(
             job["id"],
-            directory,
+            self.root / "runs" / job["id"],
             tuple(manifest["inputs"]),
             tuple(manifest["roi"]),
             {f"baseline__{k}": v for k, v in manifest["results"].items()},

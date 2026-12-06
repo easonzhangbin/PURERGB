@@ -104,7 +104,7 @@ class PreviewSnapshotStore:
             return self._copy(record, destination)
         return {**deepcopy(record), "path": str(destination)}
 
-    def prepare(self, current, reference, context, sample_step=1, *, own_files=True, worker_directory=None):
+    def prepare(self, current, reference, context, sample_step=1, *, own_files=True, worker_directory=None, pin_files=False):
         with self.lock:
             if self.closed:
                 raise ValueError("预览快照已关闭")
@@ -119,6 +119,16 @@ class PreviewSnapshotStore:
                     first if current["sha256"] == reference["sha256"]
                     else self._adopt(reference, directory, "reference", source_directory)
                 )
+            elif pin_files:
+                from .workflow_retained_fit import RetainedFitStore
+
+                def pin(record, name):
+                    path = directory / name
+                    RetainedFitStore._link_or_copy(Path(record["path"]), path)
+                    return {**deepcopy(record), "path": str(path)}
+
+                first = pin(current, "current.rgb16")
+                second = first if current["sha256"] == reference["sha256"] else pin(reference, "reference.rgb16")
             else:
                 # Saved versions are immutable and not owned by this store.
                 first, second = deepcopy(current), deepcopy(reference)

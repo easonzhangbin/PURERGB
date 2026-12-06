@@ -6,9 +6,15 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.8 / Download](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.8) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.8.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.9 / Download](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.9) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.9.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
+
+## 0.2.9 · 预览、亮部与整卷导出 / Preview, highlights and roll export
+
+同一组三色 RAW 在 M1 Max 上拖动印相曝光、松手到画面稳定的中位时间，从本轮开发基线的 **196 ms 降到 81 ms**。有已确认除尘的照片从 **307 ms 降到 223 ms**。这版还可在主面板分别调节亮部曝光与原生 ISO-R 高光反差，整卷查看配准质量，并为每张彩色负片选择一个或多个引擎批量导出。
+
+On the same RAW triplet, median time from releasing Print Exposure to a settled preview fell from **196 to 81 ms**, or **307 to 223 ms** with confirmed dust repairs, on an M1 Max. The workbench also brings highlight exposure and split ISO-R contrast into the main panel, adds roll-wide alignment review, and lets you export several engine versions of each frame in one batch. [实测条件与实拍对照 / Measurements and film comparison](docs/releases/0.2.9.md)
 
 ## 0.2.8 新增智能分区密度测量 / Smart zonal density metering in 0.2.8
 
@@ -127,14 +133,14 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ## 安装与启动
 
-**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.8/PURE-RGB-0.2.8-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.9/PURE-RGB-0.2.9-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 ### 从源码运行
 
-需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.8 正式版源码。
+需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.9 正式版源码。
 
 ```bash
-git clone --branch v0.2.8 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch v0.2.9 https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command
@@ -143,7 +149,7 @@ python3 bootstrap.py
 要在 Finder 里启动，可在本机完成上述安装后构建应用。该应用仍使用构建时的源码目录和虚拟环境。
 
 ```bash
-vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.8.app"
+vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.9.app"
 ```
 
 应用在启动后及持续运行期间每 24 小时查询 GitHub 正式发布通道。点击「查看更新」阅读说明并下载安装，也可以在 macOS 的 PURE RGB 菜单中主动检查。

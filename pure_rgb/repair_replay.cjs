@@ -83,7 +83,49 @@ async function main() {
     algorithm: W * H > 4_194_304 ? 'PURE Neg healLarge k=1' : 'PURE Neg heal'});
 }
 
-main().catch(error => {
+// The live preview owner supplies native RGB16 and 8-bit mask bytes over one
+// private socket. EOF releases the resident process if its owner disappears.
+async function previewLoop(fd) {
+  const { heal } = require(path.join(process.cwd(), 'vendor/film-dust/engine/heal.js'));
+  function read(size, allowEof = false) {
+    const bytes = Buffer.allocUnsafeSlow(size);
+    for (let offset = 0; offset < size;) {
+      const count = fsSync.readSync(fd, bytes, offset, size - offset, null);
+      if (!count) {
+        if (allowEof && offset === 0) return null;
+        throw new Error('Incomplete preview repair request');
+      }
+      offset += count;
+    }
+    return bytes;
+  }
+  function write(bytes) {
+    for (let offset = 0; offset < bytes.length;) {
+      offset += fsSync.writeSync(fd, bytes, offset, bytes.length - offset);
+    }
+  }
+  for (;;) {
+    const header = read(8, true);
+    if (!header) return;
+    const width = header.readUInt32LE(0), height = header.readUInt32LE(4);
+    const count = width * height;
+    if (count < 1 || count > 4_194_304) throw new Error('Invalid preview repair size');
+    const bytes = read(count * 6);
+    const data = new Uint16Array(bytes.buffer, bytes.byteOffset, count * 3);
+    const mask = read(count);
+    for (let index = 0; index < count; index++) mask[index] = mask[index] ? 1 : 0;
+    const healed = await heal(data, width, height, 3, mask, null, () => {}, tick);
+    const metadata = Buffer.from(JSON.stringify({algorithm: 'PURE Neg heal', detector_calls: 0, healed}));
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(metadata.length);
+    write(size);
+    write(metadata);
+    write(bytes);
+  }
+}
+
+const task = process.argv[2] === '--preview-fd' ? previewLoop(Number(process.argv[3])) : main();
+task.catch(error => {
   emit({type: 'error', message: error.message || String(error)});
   process.exitCode = 1;
 });

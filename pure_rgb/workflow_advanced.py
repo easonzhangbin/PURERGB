@@ -284,7 +284,7 @@ def advanced_groups(recipe, engine, bw, stage):
             _group(
                 "common_positive",
                 "跨引擎公共正光",
-                "对所有引擎生效的亮度曲线调整（阴影提亮、高光压暗、中间调 S 曲线）；关闭时与引擎原始输出逐字节一致。",
+                "在正像上按亮度调整，三通道共用增益。高光压暗从线性亮度 50% 起平滑生效；需要展开相纸白中的细节时，请调节负片密度域的亮部。",
                 (
                     _spec("highlight", "高光压暗", 0.0, 0.0, 100.0, 1.0),
                     _spec("shadow", "阴影提亮", 0.0, 0.0, 100.0, 1.0),
@@ -479,16 +479,7 @@ def advanced_values(recipe, group_key):
     elif group_key == "native_float":
         values = recipe.get("native_float_controls", {}).get("values", {})
     elif group_key == "common_positive":
-        doc = recipe.get("common_positive_controls")
-        values = (
-            {
-                "highlight": doc.get("highlight", 0.0),
-                "shadow": doc.get("shadow", 0.0),
-                "tone": doc.get("tone", 0.0),
-            }
-            if doc
-            else {}
-        )
+        values = recipe.get("common_positive_controls") or {}
     elif group_key == "experimental_flex":
         doc = (recipe.get("experimental_film_controls") or {}).get("flex") or {}
         channels = doc.get("channel_negative", [False, False, False])
@@ -610,13 +601,10 @@ def apply_advanced(recipe, engine, bw, changes):
                 result.get("native_float_controls"), group.specs, values
             )
         elif key == "common_positive":
-            from .workflow_ui_model import common_positive_controls
-
-            result["common_positive_controls"] = common_positive_controls(
-                highlight=values.get("highlight", 0.0),
-                shadow=values.get("shadow", 0.0),
-                tone=values.get("tone", 0.0),
-            )
+            doc = result.get("common_positive_controls") or {"version": 1}
+            result["common_positive_controls"] = {
+                **doc, "enabled": True, **{s.key: values.get(s.key, s.default) for s in group.specs},
+            }
         elif key in ("experimental_flex", "experimental_nikon"):
             from .workflow_ui_model import experimental_film_controls
 

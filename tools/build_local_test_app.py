@@ -23,6 +23,8 @@ FLAT = Path("assets/branding/deliveries/2026-11-17-flat")
 SPLASH = Path("assets/branding/deliveries/2026-11-13-png-final/Asset-1@2x.png")
 GUIDES = (
     Path("docs/OPERATING_MANUAL.zh-CN.md"),
+    Path("docs/RGB_TRICHROME_GUIDE.zh-CN.md"),
+    Path("docs/RGB_TRICHROME_GUIDE.en.md"),
     Path("docs/RGB_LIGHT_BALANCE_BILINGUAL.md"),
     Path("docs/releases/smart-zonal-metering.md"),
 )

@@ -20,7 +20,7 @@ from .editing_render import experimental_positive
 from .endpoint_study import EndpointFit
 from .engines import Analysis, density_auto, flexcolor_research, check_reference_sources
 from .native import check_baseline, encode_experiment, native_export, sha256
-from .native_headroom import native_headroom_active, native_headroom_strength, native_local_highlight
+from .native_headroom import native_headroom_active, metered_headroom, native_local_highlight, native_tonal_evs
 from .preview_data import verified_pixels
 from .preview_fit_transport import MAX_FIT_EDGE, FitReferenceCache, can_transport_fit, write_fit_records
 from .preview_grid import post_requires_full_grid
@@ -47,7 +47,7 @@ from .workspace import (
     checked_flex_research_controls,
     checked_nikon_research_controls,
 )
-from .flatfield import attach_calibration
+from .flatfield import attach_calibration, use_render_gain_provider
 from .diagnostics import setup, event, failure, span, MemorySampler
 from .positive_post import post_codes
 from .output_orientation_cache import cached_preview, remember_completed
@@ -64,6 +64,8 @@ EDITING_DOCUMENT_KEYS = (
     "measurement_method",
     "density_metering",
     "smart_metering",
+    "metered_highlight_area",
+    "zonal_global_headroom",
     "native_controls",
     "native_float_controls",
     "native_spatial_controls",
@@ -383,11 +385,8 @@ class Session:
         if self.processor is not None:
             return
         from negpy.domain.models import WorkspaceConfig
-        from negpy.features.flatfield.logic import set_gain_provider
-        from negpy.services.assets.flatfield import FlatFieldProfiles
-
         emit(type="progress", message="首次准备 RAW 预览；画面保持可见…")
-        set_gain_provider(FlatFieldProfiles.load_gain)
+        use_render_gain_provider()
         config = self.manifest.get(
             "native_reference_config", self.manifest["native_config"]
         )
@@ -659,11 +658,13 @@ class Session:
             film = recipe.get("native_film")
             float_controls = recipe.get("native_float_controls")
             headroom = native_headroom_active(recipe)
+            area, local_strength = metered_headroom(recipe)
             print_ev = native_print_ev(recipe)
+            tonal_evs = native_tonal_evs(recipe)
             highlight_controls = native_local_highlight(recipe)
             spatial_controls = recipe.get("native_spatial_controls")
             spatial_config = spatial_source_key = None
-            cache_documents = [document, film, recipe.get("measurement_method")]
+            cache_documents = [document, film, recipe.get("measurement_method"), area, local_strength, tonal_evs]
             if recipe.get("smart_metering"):
                 cache_documents.append(recipe["smart_metering"])
             if float_controls:
@@ -728,18 +729,28 @@ class Session:
                         config = native_config(config, document)
                         from .measurement_method import original_config, smart_support_requested, uses_native_endpoints
 
-                        if smart_support_requested(recipe):
+                        old_area = headroom and area and area["version"] == 1
+                        if smart_support_requested(recipe) or old_area:
                             from dataclasses import replace
                             from .measurement_method import smart_render_config
 
                             # A resident session fixes source, ROI and confirmed mask. Creative
                             # print edits reuse the exact measured negative-process settings.
                             original_process = config.process
-                            if self.smart_process_cache is None or self.smart_process_cache[0] != original_process:
-                                config, _ = smart_render_config(self.source, config, self.manifest["roi"], recipe)
-                                self.smart_process_cache = original_process, config.process
+                            if self.smart_process_cache is None or self.smart_process_cache["input"] != original_process:
+                                config, window = smart_render_config(self.source, config, self.manifest["roi"], recipe)
+                                self.smart_process_cache = dict(input=original_process, process=config.process, window=window)
                             else:
-                                config = replace(config, process=self.smart_process_cache[1])
+                                config = replace(config, process=self.smart_process_cache["process"])
+                            if old_area:
+                                from .measurement_method import smart_metering_receipt
+                                from .metered_highlights import upgraded_area
+
+                                if "evidence" not in self.smart_process_cache:
+                                    review = smart_metering_receipt(self.source, self.manifest["roi"], recipe,
+                                                                   self.smart_process_cache["window"], config=config)
+                                    self.smart_process_cache["evidence"] = review["highlight_evidence"]
+                                area = upgraded_area(area, self.smart_process_cache["evidence"])
                         elif uses_native_endpoints(recipe):
                             config = original_config(config, self.manifest["roi"], self.source.shape)
                 with span(
@@ -764,15 +775,17 @@ class Session:
                             source_key=spatial_source_key,
                             snapshot=self.spatial_snapshot,
                             highlight=highlight_controls,
+                            metered_area=area if headroom else None, headroom_strength=local_strength if headroom else 0.,
                             point=float_controls,
                             film=film,
                             print_ev=print_ev,
+                            tonal_evs=tonal_evs,
                         )
-                    elif headroom or (print_ev and not highlight_controls):
+                    elif headroom or tonal_evs or (print_ev and not highlight_controls):
                         payload, _, _ = _native_headroom_export(
                             self.processor, config, self.manifest["inputs"], self.export, float_controls,
-                            strength=native_headroom_strength(recipe) if headroom else 0,
-                            print_ev=print_ev,
+                            strength=local_strength if headroom else 0, area=area,
+                            print_ev=print_ev, tonal_evs=tonal_evs,
                         )
                         self.native_print_cache = {key: deepcopy(self.processor.pure_native_print)}
                     elif highlight_controls:
@@ -967,12 +980,10 @@ class Session:
         # validate and cache correctly but never reach preview pixels.
         from .common_positive import (
             apply_common_positive,
-            checked_common_positive_controls,
+            finishing_positive_controls,
         )
 
-        common = checked_common_positive_controls(
-            recipe.get("common_positive_controls")
-        )
+        common = finishing_positive_controls(recipe, mode)
         if common:
             pixels = apply_common_positive(pixels, common)
         pixels, acceleration = preview_output_codes(
@@ -1056,6 +1067,9 @@ def main():
     setup("preview")
     if os.name == "posix" and os.getpgrp() != os.getpid():
         os.setsid()
+    from .repair_preview_worker import RepairPreviewWorker
+
+    repair_worker = RepairPreviewWorker()
     session = None
     retained_density = None
     fit_reference = FitReferenceCache()
@@ -1070,6 +1084,7 @@ def main():
         try:
             request = json.loads(line)
             if isinstance(request, dict) and request.get("action") == "clear_derived":
+                repair_worker.close()
                 fit_reference.clear()
                 cache = getattr(session, "density_preview", None)
                 if cache is not None:
@@ -1103,6 +1118,7 @@ def main():
             )
             if not reused:
                 # Release the old RAW and native caches before decoding another photo.
+                repair_worker.close()
                 fit_reference.clear()
                 verified_inputs = getattr(session, "authenticated_inputs", None)
                 if getattr(session, "density_preview", None) is not None:
@@ -1117,6 +1133,7 @@ def main():
                     request["directory"],
                     **({"authenticated_inputs": verified_inputs} if "draft_recipe" in request and verified_inputs else {}),
                 )
+                session.repair_worker = repair_worker
                 if retained_density is not None:
                     if hasattr(session, "density_preview") and retained_density.rebind(session):
                         session.density_preview = retained_density
@@ -1294,6 +1311,7 @@ def main():
                     metering_path.unlink(missing_ok=True)
             incoming.finish()
 
+    repair_worker.close()
     if session is not None and hasattr(session, "close"):
         session.close()
     if retained_density is not None:

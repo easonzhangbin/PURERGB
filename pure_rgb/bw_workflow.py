@@ -307,6 +307,10 @@ def render_bw(request, *, emit_callback=None):
             icc_sha256=hashlib.sha256(icc).hexdigest(),
             kind="Unchanged NegPy B&W print stages with explicit optional density/highlight additions",
         )
+        from .common_positive import CURVE_POLICY, uses_positive_curve
+
+        if uses_positive_curve(recipe):
+            record["positive_curve_policy"] = CURVE_POLICY
         actual, actual_icc = verified_pixels(record)
         if not np.array_equal(actual, pixels) or actual_icc != icc:
             raise ValueError("B&W TIFF pixel/ICC verification failed")

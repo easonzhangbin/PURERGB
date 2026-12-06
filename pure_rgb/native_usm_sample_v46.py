@@ -34,7 +34,8 @@ class _USMBandEngine(_SpatialEngine):
         return super()._run_stage(image, config, cache_field, processor_fn, context, pipeline_changed)
 
 
-def render_original_usm_band(runner, source, render_config, band_start, *, print_ev=0.0):
+def render_original_usm_band(runner, source, render_config, band_start, *, print_ev=0.0,
+                             metered_area=None, headroom_strength=0., tonal_evs=None):
     from .density_preview_v44 import native_usm_supported
     from .live_worker import preview_checkpoint
 
@@ -61,7 +62,8 @@ def render_original_usm_band(runner, source, render_config, band_start, *, print
         readback_metrics=False, cache_stages=False)
     engine = _USMBandEngine(runner._metrics, runner._sha256, log_domain=film_domain_for(source))
     image = engine.process(dense, render_config, f"{runner._sha256}:usm:{band_start}", context,
-                           print_ev=print_ev)
+                           print_ev=print_ev, metered_area=metered_area, headroom_strength=headroom_strength,
+                           source_rectangle=[0, low, width, high], tonal_evs=tonal_evs)
     if image.shape != dense.shape or not np.isfinite(image).all():
         raise ValueError("Native USM band produced invalid or changed-geometry output")
     _check_source(source, runner._identity)

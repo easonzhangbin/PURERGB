@@ -187,6 +187,7 @@ class Canvas(QWidget):
     zoom_changed = pyqtSignal(float)
     full_resolution_requested = pyqtSignal()
     detail_requested = pyqtSignal(object)
+    detail_reused = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -220,6 +221,7 @@ class Canvas(QWidget):
         self._detail_roi = None
         self._detail_provisional = False
         self._detail_step = 1
+        self._detail_history = []
         self._detail_full_requested = False
         self.detail_timer = QTimer(self)
         self._detail_suspended = False
@@ -261,6 +263,7 @@ class Canvas(QWidget):
     def clear_detail(self):
         """Discard an old recipe's overlay and make late completions harmless."""
         self.detail_timer.stop()
+        self._detail_history.clear()
         self._detail_serial += 1
         self._detail_pending = None
         self._detail_full_requested = False
@@ -364,7 +367,25 @@ class Canvas(QWidget):
         visible["sample_step"] = request["sample_step"]
         active = (dict(roi=self._detail_roi, sample_step=self._detail_step)
                   if self._detail_roi is not None and not self._detail_provisional else None)
-        if self._detail_covers(active, visible) or self._detail_covers(self._detail_pending, visible):
+        if self._detail_covers(active, visible):
+            if self._detail_pending and not self._detail_covers(self._detail_pending, visible):
+                self._detail_serial += 1
+                self._detail_pending = None
+                self.detail_reused.emit()
+            return
+        for index in range(len(self._detail_history) - 1, -1, -1):
+            bounds, image, comparison, _ = self._detail_history[index]
+            if self._detail_covers(bounds, visible) and (not self.split or comparison is not None):
+                self._detail_history.append(self._detail_history.pop(index))
+                self._detail_roi, self._detail_step = bounds["roi"], bounds["sample_step"]
+                self._detail_current, self._detail_reference = image, comparison
+                self._detail_provisional = False
+                self._detail_serial += 1
+                self._detail_pending = None
+                self.detail_reused.emit()
+                self.update()
+                return
+        if self._detail_covers(self._detail_pending, visible):
             return
         self._detail_serial += 1
         request["request_id"] = self._detail_serial
@@ -397,6 +418,12 @@ class Canvas(QWidget):
         self._detail_provisional = provisional
         if not provisional:
             self._detail_pending = None
+            bounds = dict(roi=list(roi), sample_step=sample_step)
+            size = current.sizeInBytes() + (reference.sizeInBytes() if reference is not None else 0)
+            self._detail_history[:] = [entry for entry in self._detail_history if entry[0] != bounds]
+            self._detail_history.append((bounds, self._detail_current, self._detail_reference, size))
+            while len(self._detail_history) > 4 or sum(entry[3] for entry in self._detail_history) > 64 * 1024**2:
+                self._detail_history.pop(0)
         self.update()
         return True
 

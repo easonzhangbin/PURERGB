@@ -2,9 +2,12 @@
 
 from dataclasses import replace
 from copy import deepcopy
+from functools import cache
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 
 import numpy as np
 
@@ -34,6 +37,47 @@ FILE_FILTER = (
     + " ".join(f"*{s} *{s.upper()}" for s in RAW_EXTENSIONS)
     + " *.npz *.NPZ);;增益 NPZ (*.npz *.NPZ)"
 )
+_render_gain_files = {}
+_render_gain_lock = Lock()
+
+
+@cache
+def _render_gain_directory():
+    return TemporaryDirectory(prefix="pure-rgb-render-gain-")
+
+
+def _load_render_gain(profile_id):
+    from negpy.features.flatfield.logic import GainEntry
+    from negpy.services.assets.flatfield import FlatFieldProfiles
+
+    record = _render_gain_files.get(profile_id)
+    if record is None:
+        return FlatFieldProfiles.load_gain(profile_id)
+    path, token = record
+    return GainEntry(np.load(path, allow_pickle=False), token)
+
+
+def use_render_gain_provider():
+    from negpy.features.flatfield.logic import set_gain_provider
+
+    set_gain_provider(_load_render_gain)
+
+
+def _register_render_gain(gain):
+    from negpy.features.flatfield.logic import gain_token
+
+    gain = np.ascontiguousarray(gain, dtype=np.float32)
+    token = gain_token(gain)
+    shape = "x".join(map(str, gain.shape))
+    identifier = f"pure-rgb-{shape}-{token}"
+    # A worker can retain several configured sources. Keep the gain files
+    # for that process without inserting preview or export profiles in NegPy.
+    with _render_gain_lock:
+        if identifier not in _render_gain_files:
+            path = Path(_render_gain_directory().name) / f"{identifier}.npy"
+            np.save(path, gain, allow_pickle=False)
+            _render_gain_files[identifier] = path, token
+    return identifier
 
 
 def capture_info(path):
@@ -354,8 +398,7 @@ def prepare_calibration(calibration, directory, targets=()):
 
 
 def attach_calibration(config, calibration, directory, targets=(), strength=1.0):
-    from negpy.features.flatfield.logic import set_gain_provider, flatfield_token
-    from negpy.services.assets.flatfield import FlatFieldProfiles
+    from negpy.features.flatfield.logic import flatfield_token
 
     if (
         isinstance(strength, bool)
@@ -395,10 +438,8 @@ def attach_calibration(config, calibration, directory, targets=(), strength=1.0)
         report = {**report, "sensor_mapping": mapping}
     report = {**report, "strength": float(strength),
               "strength_curve": "linear-blend" if strength <= 1.0 else "exposure-stops-v1"}
-    set_gain_provider(FlatFieldProfiles.load_gain)
-    identifier = FlatFieldProfiles.import_gain(
-        gain, name="PURE RGB flat field", source=calibration["path"]
-    )
+    identifier = _register_render_gain(gain)
+    use_render_gain_provider()
     config = replace(
         config, flatfield=replace(config.flatfield, apply=True, profile_id=identifier)
     )

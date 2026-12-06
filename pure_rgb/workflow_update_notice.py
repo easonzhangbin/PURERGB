@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "「画幅与测量」新增智能分区测量。可先看排除候选区域会怎样改变亮部和暗部，再决定是否采用。\n"
-            "修复了更换排除区域后，预览仍可能沿用旧密度结果的问题。"
+            "滑杆松手后更快显示清晰预览。亮部曝光与高光反差可在调色主面板分别调整。\n"
+            "新增整卷配准预检，并可为每张彩色负片一次导出多个引擎版本。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

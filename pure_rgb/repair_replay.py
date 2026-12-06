@@ -29,6 +29,7 @@ from .native import sha256
 from .preview_data import verified_pixels
 from .preview_requests_v44 import PreviewSuperseded
 from .repair_bridge import DEFAULT_BACKEND, backend_identity
+from .repair_preview_worker import MAX_PREVIEW_PIXELS
 from .workspace import write_json
 
 
@@ -211,7 +212,7 @@ def _sample_mask(mask, pixels, output_size, sample_step, viewport):
                          output_size=size)
 
 
-def _mapped_mask(plan, mask, mapping, pixels, output_size, sample_step, viewport):
+def _mapped_mask(plan, mask, mapping, pixels, output_size, sample_step, viewport, preview_worker=None):
     from .repair_geometry import frame_descriptor, sample_repair_mask
 
     if (not isinstance(mapping, dict) or set(mapping) != {"version", "source", "target"}
@@ -223,8 +224,18 @@ def _mapped_mask(plan, mask, mapping, pixels, output_size, sample_step, viewport
     original = frame_descriptor(parent["recipe"], parent, plan["binding"]["mode"])
     if original != mapping["source"]:
         raise ValueError("除尘坐标映射与已认证原审核不一致")
-    sampled, grid = sample_repair_mask(mask, original, mapping["target"],
-        output_size=output_size, sample_step=sample_step, viewport=viewport)
+    cached = None
+    if preview_worker is not None:
+        cache_key = _hash_value([plan["mask_sha256"], mapping, output_size, sample_step, viewport])
+        cached = preview_worker.mapped_mask
+    if cached is not None and cached[0] == cache_key:
+        sampled, grid = cached[1], deepcopy(cached[2])
+    else:
+        sampled, grid = sample_repair_mask(mask, original, mapping["target"],
+            output_size=output_size, sample_step=sample_step, viewport=viewport)
+        if preview_worker is not None and sampled.size <= MAX_PREVIEW_PIXELS:
+            sampled.flags.writeable = False
+            preview_worker.mapped_mask = cache_key, sampled, deepcopy(grid)
     if sampled.shape != pixels.shape[:2]:
         raise ValueError("除尘映射蒙版与当前预览采样网格不一致")
     evidence = (parent_path, identity, plan["parent_manifest"]["sha256"])
@@ -329,9 +340,32 @@ def _run_helper(root, scratch, request, on_progress, *, checkpoint=None):
                 process.stdout.close()
 
 
+def _file_repair(root, directory, pixels, icc, sampled, on_progress, checkpoint):
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".repair-replay-", dir=directory) as temporary:
+        scratch = Path(temporary)
+        source_path, mask_path, result_path = (scratch / name for name in ("input.tiff", "mask.tiff", "output.tiff"))
+        _write_tiff(source_path, pixels, icc)
+        tifffile.imwrite(mask_path, sampled, photometric="minisblack", compression=None, metadata=None)
+        temporary_evidence = [(path, _identity(path), sha256(path)) for path in (source_path, mask_path)]
+        if checkpoint is not None:
+            checkpoint()
+        options = {"checkpoint": checkpoint} if checkpoint is not None else {}
+        result = _run_helper(root, scratch, dict(backend=str(root), input=str(source_path),
+                             mask=str(mask_path), output=str(result_path)), on_progress, **options)
+        if checkpoint is not None:
+            checkpoint()
+        actual, actual_icc = verified_pixels(dict(path=str(result_path), sha256=sha256(result_path)))
+        if actual.shape != pixels.shape or actual_icc != icc:
+            raise ValueError("除尘重放结果尺寸或ICC不一致")
+        _unchanged(temporary_evidence)
+        return actual, result
+
+
 def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step=1,
                   viewport=None, on_progress=lambda event: None, frame_mapping=None,
-                  mask_destination=None, checkpoint=None):
+                  mask_destination=None, checkpoint=None, preview_worker=None):
     """Return new RGB16 pixels plus replay evidence, leaving input unchanged.
 
     ``on_progress`` may raise to cancel. The live-preview ``checkpoint`` also
@@ -345,12 +379,14 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
     plan = deepcopy(plan)
     if checkpoint is not None:
         checkpoint()
+    if pixels.shape[0] * pixels.shape[1] > MAX_PREVIEW_PIXELS:
+        preview_worker = None
     mask, root, backend_stamp, evidence = _verified_plan(plan)
     if frame_mapping is None:
         sampled, grid = _sample_mask(mask, pixels, output_size, sample_step, viewport)
     else:
         sampled, grid, parent_evidence = _mapped_mask(
-            plan, mask, frame_mapping, pixels, output_size, sample_step, viewport)
+            plan, mask, frame_mapping, pixels, output_size, sample_step, viewport, preview_worker)
         evidence.append(parent_evidence)
     if mask_destination is not None and (sample_step != 1 or viewport is not None):
         raise ValueError("仅完整分辨率输出可保存除尘派生蒙版")
@@ -379,37 +415,32 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
         _unchanged(evidence)
         save_mask()
         return pixels, {**provenance, "changed_pixels": 0, "algorithm": "empty-mask"}
-    directory = Path(directory).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
     on_progress({"type": "progress", "fraction": 0, "message": "核验已确认除尘计划"})
-    with tempfile.TemporaryDirectory(prefix=".repair-replay-", dir=directory) as temporary:
-        scratch = Path(temporary)
-        source_path, mask_path, result_path = (scratch / name for name in ("input.tiff", "mask.tiff", "output.tiff"))
-        _write_tiff(source_path, pixels, icc)
-        tifffile.imwrite(mask_path, sampled, photometric="minisblack", compression=None, metadata=None)
-        temporary_evidence = [(path, _identity(path), sha256(path)) for path in (source_path, mask_path)]
-        if checkpoint is not None:
-            checkpoint()
-        options = {"checkpoint": checkpoint} if checkpoint is not None else {}
-        result = _run_helper(root, scratch, dict(backend=str(root), input=str(source_path),
-                             mask=str(mask_path), output=str(result_path)), on_progress, **options)
-        if checkpoint is not None:
-            checkpoint()
-        actual, actual_icc = verified_pixels(dict(path=str(result_path), sha256=sha256(result_path)))
-        if actual.shape != pixels.shape or actual_icc != icc:
-            raise ValueError("除尘重放结果尺寸或ICC不一致")
-        changed_count = _changed_pixels(actual, pixels, sampled)
-        _unchanged(evidence + temporary_evidence)
-        if _pixel_hash(pixels) != before:
-            raise ValueError("除尘重放期间输入像素发生变化")
-        if (str(root), _backend_files(root)) != backend_stamp:
-            raise ValueError("PURE Neg 引擎在重放期间发生变化")
-        provenance.update(changed_pixels=changed_count, algorithm=result["algorithm"],
-                          healed=result.get("healed", {}))
-        if checkpoint is not None:
-            checkpoint()
-        save_mask()
-        return actual, provenance
+    if preview_worker is not None:
+        try:
+            actual, result = preview_worker.heal(root, backend_stamp, pixels, sampled, checkpoint)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            # A lost or unavailable resident transport can retry this same frame
+            # through the normal authenticated file-backed renderer.
+            if checkpoint is not None:
+                checkpoint()
+            actual, result = _file_repair(root, directory, pixels, icc, sampled, on_progress, checkpoint)
+    else:
+        actual, result = _file_repair(root, directory, pixels, icc, sampled, on_progress, checkpoint)
+    if checkpoint is not None:
+        checkpoint()
+    changed_count = _changed_pixels(actual, pixels, sampled)
+    _unchanged(evidence)
+    if _pixel_hash(pixels) != before:
+        raise ValueError("除尘重放期间输入像素发生变化")
+    if (str(root), _backend_files(root)) != backend_stamp:
+        raise ValueError("PURE Neg 引擎在重放期间发生变化")
+    provenance.update(changed_pixels=changed_count, algorithm=result["algorithm"],
+                      healed=result.get("healed", {}))
+    if checkpoint is not None:
+        checkpoint()
+    save_mask()
+    return actual, provenance
 
 
 def replay_record(source_record, plan, *, directory, on_progress=lambda event: None,

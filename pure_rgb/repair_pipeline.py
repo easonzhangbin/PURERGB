@@ -47,6 +47,8 @@ def preview_repair(request, session, pixels, reference, icc, *, on_progress, che
         viewport=viewport,
         on_progress=on_progress,
     )
+    if getattr(session, "repair_worker", None) is not None:
+        options["preview_worker"] = session.repair_worker
     if mapping is not None:
         options["frame_mapping"] = mapping
     if checkpoint is not None:

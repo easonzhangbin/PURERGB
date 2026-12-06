@@ -46,7 +46,8 @@ class LabGridSchedule:
             for start, end, low, high in self.bands:
                 if check is not None:
                     check()
-                tile = processor(image[low:high, self.left:self.right], context)
+                support = image[low:high, self.left:self.right]
+                tile = processor(support, context, (self.left, low)) if fused else processor(support, context)
                 for output, ((x0, y0, x1, y1), step) in zip(outputs, self.grids):
                     first = max(0, (start - y0 + step - 1) // step)
                     stop = min(len(output), (min(end, y1) - y0 + step - 1) // step)

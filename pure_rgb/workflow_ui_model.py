@@ -1,6 +1,7 @@
 """Photo/engine drafts for the staged desktop, using the existing recipe contracts."""
 
 from copy import deepcopy
+from functools import cache
 import hashlib
 from itertools import chain
 import json
@@ -13,7 +14,11 @@ from .highlight_workflow import (
     highlight_support,
     select_highlight_reference,
 )
+from .native import sha256
 from .preview_data import ROOT
+from .metered_highlight_policy import (
+    highlight_evidence_fields, saved_metered_highlight_current, uses_metered_highlight_matte,
+)
 from .output_orientation import checked_document as checked_output_orientation
 from .picture import validate_metering_roi
 from .workspace import Workspace, checked_recipe, freeze_render_request, source_recipe_identity, write_json
@@ -47,6 +52,27 @@ RESULT_MODES = {"native": "native", "nikon": "cool-shared-rgb", "flex": "flex-en
 STRAIGHTEN_KEYS = ("geometry.fine_rotation", "geometry.crop_to_valid")
 
 
+def _remove_metered_highlights(recipe):
+    """Restore the global print or the manual reference that preceded the local edit."""
+    from .native_headroom import HEADROOM_CONTROL, HEADROOM_STRENGTH
+
+    area = recipe.pop("metered_highlight_area", None)
+    if area is None:
+        return False
+    values = recipe.setdefault("native_controls", dict(version=1, values={}))["values"]
+    values.pop(HEADROOM_CONTROL, None)
+    base = area.get("base_strength", 0.)
+    if recipe.get("measurement_method") == "zonal" and base > 0:
+        recipe["zonal_global_headroom"] = True
+    if base == 0 and area.get("resume_manual"):
+        values.pop(HEADROOM_STRENGTH, None)
+        if not values:
+            recipe.pop("native_controls")
+    else:
+        values[HEADROOM_STRENGTH] = base
+    return True
+
+
 def straighten_values(recipe, engine):
     """Read the non-default straightening settings from a checked recipe."""
     values = recipe.get("post_controls", {}).get(RESULT_MODES[engine], {}).get("values", {})
@@ -77,6 +103,14 @@ def with_straighten(recipe, engine, settings):
 def _metering_recipe_identity(recipe):
     """Keep every analysis input while ignoring output-only geometry."""
     result = deepcopy(recipe)
+    # Print-only edits leave the source and density evidence unchanged.
+    result.pop("metered_highlight_area", None)
+    result.pop("zonal_global_headroom", None)
+    controls = result.get("native_controls", {}).get("values", {})
+    for key in ("exposure.negative_headroom", "exposure.negative_headroom_strength", "exposure.print_exposure_ev"):
+        controls.pop(key, None)
+    if "native_controls" in result and not controls:
+        result.pop("native_controls")
     for field in ("crop", "output_roi", "output_orientation"):
         result.pop(field, None)
     post = result.get("post_controls")
@@ -133,11 +167,12 @@ def nikon_threads():
     return max(1, min(8, os.cpu_count() or 1))
 
 
-def common_positive_controls(highlight=0.0, shadow=0.0, tone=0.0):
+def common_positive_controls(highlight=0.0, shadow=0.0, tone=0.0, *, shadow_ev=0., midtone_ev=0., highlight_ev=0.):
     from .common_positive import checked_common_positive_controls
 
     return checked_common_positive_controls(
-        dict(version=1, enabled=True, highlight=highlight, shadow=shadow, tone=tone)
+        dict(version=1, enabled=True, highlight=highlight, shadow=shadow, tone=tone,
+             shadow_ev=shadow_ev, midtone_ev=midtone_ev, highlight_ev=highlight_ev)
     )
 
 
@@ -526,6 +561,10 @@ class WorkflowProject:
 
         method = measurement.get("method", "negpy")
         result = native_recipe(recipe) if method in ("negpy", "smart_zonal") else deepcopy(recipe)
+        if method == "negpy":
+            _remove_metered_highlights(result)
+        if method != "zonal":
+            result.pop("zonal_global_headroom", None)
         result.pop("smart_metering", None)
         if method == "smart_zonal":
             result["smart_metering"] = deepcopy(measurement["smart_metering"])
@@ -1405,34 +1444,43 @@ class WorkflowProject:
         return "highlight" in self.native_render_updates(photo, saved=saved)
 
     def native_render_updates(self, photo=None, *, saved=None):
-        """Find which processing operations need to regenerate the saved Native result."""
+        """Find which processing policies need to regenerate the selected saved result."""
+        from .common_positive import saved_positive_curve_current, uses_positive_curve
         from .draft_preview import (
             saved_highlight_recovery_current, saved_print_exposure_current, uses_direct_highlight_recovery,
         )
-        from .native_headroom import native_local_highlight
+        from .native_headroom import (native_local_highlight, native_tonal_evs, saved_tonal_exposure_current,
+                                      uses_native_paper_shoulder, saved_native_headroom_current)
         from .professional_controls import native_print_ev
 
         photo = photo or self.photo()
-        if not photo or photo["engine"] != "native":
+        if not photo:
             return ()
         job = saved if saved is not None else self.saved_job(photo)
         if not job:
             return ()
+        mode = RESULT_MODES[photo["engine"]]
         recipe = job["recipe"]
         highlight = native_local_highlight(recipe) or {}
         local = bool(highlight.get("effect_area") or highlight.get("protection"))
         recovery = uses_direct_highlight_recovery(recipe)
+        metered = uses_metered_highlight_matte(recipe)
         relevant = ()
-        if local or recovery:
+        if uses_positive_curve(recipe):
+            relevant += ("positive_curve",)
+        shoulder = mode == "native" and uses_native_paper_shoulder(recipe)
+        if mode == "native" and (local or recovery or metered or shoulder):
             relevant += ("highlight",)
-        if native_print_ev(recipe):
+        if mode == "native" and native_print_ev(recipe):
             relevant += ("print_exposure",)
+        if mode == "native" and native_tonal_evs(recipe):
+            relevant += ("tonal_exposure",)
         if not relevant:
             return ()
         path = self.workspace.root / "runs" / job["id"] / "manifest.json"
         try:
             stat = path.stat()
-            identity = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            identity = (mode, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             cached = self._native_render_policy_cache.get(job["id"])
             if cached and cached[0] == identity:
                 return cached[1]
@@ -1441,11 +1489,17 @@ class WorkflowProject:
             direct = manifest.get("highlight_processing") or {}
             processing = spatial.get("high_processing") or direct.get("highlight_processing") or {}
             stale = ()
-            if ((local and processing.get("local_selection_policy") != "highlight-luminance-soft-v2")
-                    or (recovery and not saved_highlight_recovery_current(manifest))):
+            if "positive_curve" in relevant and not saved_positive_curve_current(manifest, mode):
+                stale += ("positive_curve",)
+            if "highlight" in relevant and ((local and processing.get("local_selection_policy") != "highlight-luminance-soft-v2")
+                    or (recovery and not saved_highlight_recovery_current(manifest))
+                    or (metered and not saved_metered_highlight_current(manifest))
+                    or (shoulder and not saved_native_headroom_current(manifest))):
                 stale += ("highlight",)
             if "print_exposure" in relevant and not saved_print_exposure_current(manifest):
                 stale += ("print_exposure",)
+            if "tonal_exposure" in relevant and not saved_tonal_exposure_current(manifest):
+                stale += ("tonal_exposure",)
             self._native_render_policy_cache[job["id"]] = (identity, stale)
             return stale
         except (OSError, ValueError, TypeError, AttributeError):
@@ -1519,40 +1573,79 @@ class WorkflowProject:
         self.data["checked"] = [photo["id"] for photo in self.photos if photo["id"] in selected]
         self.save()
 
+    @staticmethod
+    def export_engines(photo):
+        choices = photo.get("export_engines") or [photo["engine"]]
+        allowed = ("native",) if photo["source_mode"] == "bw" else ENGINES
+        if not isinstance(choices, (list, tuple)) or any(engine not in allowed for engine in choices):
+            raise ValueError("该照片包含不适用的导出引擎，请重新选择")
+        return tuple(engine for engine in allowed if engine in choices)
+
+    def set_export_engines(self, choices):
+        """Persist explicit per-photo selections. An empty selection follows the current engine."""
+        pending = []
+        for key, engines in choices.items():
+            photo = self.photo(key)
+            selected = list(self.export_engines({**photo, "export_engines": engines})) if engines else None
+            if selected != photo.get("export_engines"):
+                pending.append((photo, selected, photo.get("export_engines")))
+        if not pending:
+            return
+        try:
+            for photo, selected, _ in pending:
+                if selected is None:
+                    photo.pop("export_engines", None)
+                else:
+                    photo["export_engines"] = selected
+            self.save()
+        except Exception:
+            for photo, _, previous in pending:
+                if previous is None:
+                    photo.pop("export_engines", None)
+                else:
+                    photo["export_engines"] = previous
+            raise
+
     def export_items(self, destination):
-        items = []
         ids = self.selected_photo_ids()
         if not ids:
             raise ValueError("请先在照片列表选择要导出的照片")
+        # Freeze each source once for the entire batch. Workers verify these hashes again.
+        file_hash = cache(sha256)
+        items = []
         for key in ids:
             photo = self.photo(key)
-            mode = RESULT_MODES[photo["engine"]]
-            if self.dirty(photo):
-                # The export worker renders this detached snapshot at full
-                # size. Subsequent edits cannot alter it or create queued jobs.
-                recipe, _ = self._highlight_reference_recipe(photo)
-                payload = dict(render={
-                    **freeze_render_request(recipe), "only_mode": mode,
-                    "decode_anchor": self.decode_anchor(photo, recipe),
-                    "repair_plan": self.repair_context(photo, recipe),
-                })
-                revision = uuid.uuid4().hex[:8]
-            else:
-                job = self.saved_job(photo)
-                sample = self.workspace.sample(job)
-                record = self.confirmed_record(sample.record(mode, "baseline"), photo)
-                payload = dict(record=deepcopy(record))
-                revision = job["id"][:8]
-            name = f"{Path(photo['base']['raw'][0]).stem}_{photo['engine']}_{revision}.tif"
-            items.append(
-                dict(
-                    id=photo["id"],
-                    mode=mode,
-                    destination=str(Path(destination) / name),
-                    **payload,
-                )
-            )
+            for engine in self.export_engines(photo):
+                # Activation initializes an unvisited engine's defaults and shared geometry.
+                # Snapshot first so preparing an export never switches the editing route.
+                snapshot = deepcopy(photo)
+                try:
+                    if snapshot["engine"] != engine:
+                        self._activate_engine(snapshot, engine)
+                    items.append(self._export_engine_item(snapshot, destination, file_hash))
+                except (OSError, ValueError) as error:
+                    name = Path(photo["base"]["raw"][0]).name
+                    raise ValueError(f"{name} · {ENGINES[engine]}：{error}") from error
         return items
+
+    def _export_engine_item(self, photo, destination, file_hash):
+        engine = photo["engine"]
+        mode = RESULT_MODES[engine]
+        if self.dirty(photo):
+            recipe, _ = self._highlight_reference_recipe(photo)
+            payload = dict(render={
+                **freeze_render_request(recipe, file_hash=file_hash), "only_mode": mode,
+                "decode_anchor": self.decode_anchor(photo, recipe),
+                "repair_plan": self.repair_context(photo, recipe),
+            })
+            revision = uuid.uuid4().hex[:8]
+        else:
+            job = self.saved_job(photo)
+            record = self.workspace.sample(job).record(mode, "baseline")
+            payload = dict(record=deepcopy(self.confirmed_record(record, photo)))
+            revision = job["id"][:8]
+        name = f"{Path(photo['base']['raw'][0]).stem}_{engine}_{revision}.tif"
+        return dict(id=photo["id"], mode=mode, destination=str(Path(destination) / name), **payload)
 
     def metering_receipt(self):
         photo = self.photo()
@@ -1586,10 +1679,71 @@ class WorkflowProject:
             automatic=spatial.get("automatic_avoidance"),
             report=processing.get("automatic_avoidance") or {},
             **(smart_receipt_fields(window) if saved_recipe.get("smart_metering") else {}),
+            **highlight_evidence_fields(processing),
             **({"zones": zones} if zones else {}),
             **({"highlight_reference_roi": reference_roi}
                if reference_roi else {}),
         )
+
+    def metered_highlight_state(self, receipt=None):
+        from .metered_highlights import from_evidence, metering_binding
+
+        photo, recipe = self.photo(), self.recipe()
+        if (photo["engine"] != "native" or photo["source_mode"] == "bw"
+                or recipe.get("measurement_method") not in ("zonal", "smart_zonal")):
+            return "unavailable"
+        area = recipe.get("metered_highlight_area")
+        if receipt is None:
+            receipt = self.metering_receipt()
+        if area and not receipt.get("highlight_evidence"):
+            valid = area["source_shape"] == list(photo["source_shape"]) and area["binding"] == metering_binding(recipe)
+            return "applied" if valid else "outdated"
+        try:
+            detected = from_evidence(recipe, photo["source_shape"], receipt)
+        except ValueError:
+            return "outdated" if area else "unavailable"
+        if area is None:
+            return "available"
+        if area["version"] == 1 and detected["version"] == 2:
+            # Rendering regenerates the matte from the very same measurement.
+            return "applied" if all(area[k] == detected[k] for k in ("source_shape", "binding")) else "outdated"
+        return "applied" if all(area.get(k) == v for k, v in detected.items()) else "outdated"
+
+    def apply_metered_highlights(self):
+        from .metered_highlights import from_evidence
+        from .native_headroom import (
+            HEADROOM_CONTROL, HEADROOM_STRENGTH, native_headroom_active, native_headroom_strength,
+            native_headroom_supported, native_local_highlight,
+        )
+
+        photo, recipe = self.photo(), self.recipe()
+        if (photo["engine"] != "native" or photo["source_mode"] == "bw"
+                or recipe.get("measurement_method") not in ("zonal", "smart_zonal")):
+            raise ValueError("请在 NegPy 彩色分区测量中识别高光")
+        previous = recipe.get("metered_highlight_area")
+        area = from_evidence(recipe, photo["source_shape"], self.metering_receipt())
+        if previous:
+            area["base_strength"] = previous.get("base_strength", 0.)
+            if previous.get("resume_manual"):
+                area["resume_manual"] = True
+        else:
+            manual = native_local_highlight(recipe)
+            area["base_strength"] = native_headroom_strength(recipe) if native_headroom_active(recipe) else 0.
+            if manual:
+                area["resume_manual"] = True
+            values = recipe.setdefault("native_controls", dict(version=1, values={}))["values"]
+            values.pop(HEADROOM_CONTROL, None)
+            values[HEADROOM_STRENGTH] = (manual or {}).get("controls", {}).get("strength", .5)
+        recipe["metered_highlight_area"] = area
+        recipe.pop("zonal_global_headroom", None)
+        if not native_headroom_supported(recipe):
+            raise ValueError("请先关闭扩散与反差遮罩，再套用分区高光")
+        return self.set_recipe(recipe, label="将识别高光用于找回")
+
+    def clear_metered_highlights(self):
+        recipe = self.recipe()
+        if _remove_metered_highlights(recipe):
+            return self.set_recipe(recipe, label="解除分区高光联动")
 
     def remember_preview_metering(self, recipe, receipt):
         """Keep an accepted draft analysis in memory, without a saved version."""

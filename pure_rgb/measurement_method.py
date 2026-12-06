@@ -94,25 +94,39 @@ def original_config(config, roi, shape):
 
 
 def original_window(source, config, roi):
-    """Read the bounds from the unchanged upstream normalization processor."""
+    """Use NegPy's original meter on the source ROI without developing a raster."""
     import numpy as np
-    from negpy.domain.interfaces import PipelineContext
-    from negpy.features.exposure.processor import NormalizationProcessor
-    from negpy.kernel.system.config import render_scale_factor
+    from negpy.features.exposure import normalization as norm
+    from negpy.features.process.models import per_channel_point_offsets
     from .density_matrix import DensityWindow
     from .engines import Analysis
+    from .immutable_source_v44 import certificate_for
 
-    config = original_config(config, roi, source.shape)
-    context = PipelineContext(
-        original_size=source.shape[:2],
-        scale_factor=render_scale_factor(source.shape),
-        process_mode=config.process.process_mode,
-        wants_uv_grid=False,
-        cache_stages=False,
-    )
-    NormalizationProcessor(config.process).process(source, context)
-    bounds = context.metrics["final_bounds"]
-    dense, thin = tuple(map(float, bounds.floors)), tuple(map(float, bounds.ceils))
+    process = original_config(config, roi, source.shape).process
+
+    def measure():
+        # Keep the SDK's exact block origin and tail, including its fallback for
+        # degenerate study rectangles. Its pointwise meter log commutes with this crop.
+        region, buffer = norm.resolve_analysis_region(
+            source.shape, None, process.analysis_buffer, process.analysis_rect, process.meter_rect
+        )
+        h, w = source.shape[:2]
+        y0, y1, x0, x1 = region or (0, h, 0, w)
+        certificate = certificate_for(source)
+        if certificate is not None and buffer == 0 and 0 <= y0 < y1 <= h and 0 <= x0 < x1 <= w:
+            grid = certificate.prefilter_grid((x0, y0, x1, y1))
+        else:
+            grid = norm.prefilter_log_grid(source[y0:y1, x0:x1], analysis_buffer=buffer)
+        matrix = norm.effective_crosstalk_matrix(process, process.process_mode)
+        return norm.analyze_log_exposure_bounds_from_log(
+            norm.unmix_log_image(grid, matrix), None, 0.0, process.luma_range_clip, process.color_range_clip
+        )
+
+    # The SDK measures the density range before applying creative point offsets.
+    bounds, _ = norm.resolve_bounds_detailed(process, measure)
+    white, black = per_channel_point_offsets(process)
+    dense = tuple(float(value + offset) for value, offset in zip(bounds.floors, white))
+    thin = tuple(float(value + offset) for value, offset in zip(bounds.ceils, black))
     analysis = Analysis(
         tuple(np.power(10.0, dense)), tuple(np.power(10.0, thin)), tuple(roi), None
     )
@@ -122,10 +136,10 @@ def original_window(source, config, roi):
         dense,
         thin,
         dict(
-            source="Unchanged NegPy NormalizationProcessor with active native process controls",
-            luma_range_clip=config.process.luma_range_clip,
-            color_range_clip=config.process.color_range_clip,
-            norm_density_range=float(context.metrics["norm_density_range"]),
+            source="NegPy native ROI prefilter and bound solver with active native process controls",
+            luma_range_clip=process.luma_range_clip,
+            color_range_clip=process.color_range_clip,
+            norm_density_range=float(norm.luminance_density_range(bounds)),
             original_same_pixel_bound_rule=True,
             auxiliary_meters="unchanged NegPy native export",
         ),

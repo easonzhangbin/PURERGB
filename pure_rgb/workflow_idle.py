@@ -86,6 +86,7 @@ class IdlePreviewScheduler(QObject):
         self.active = None
         self.generation = 0
         self.enabled = True
+        self.idle_ms = idle_ms
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(idle_ms)
@@ -95,9 +96,9 @@ class IdlePreviewScheduler(QObject):
     def busy(self):
         return self.active is not None
 
-    def _arm(self):
+    def _arm(self, delay_ms=None):
         if self.enabled and self.queue and not self.busy:
-            self.timer.start()
+            self.timer.start(self.idle_ms if delay_ms is None else delay_ms)
 
     def _cancel(self, *, requeue):
         self.timer.stop()
@@ -115,10 +116,10 @@ class IdlePreviewScheduler(QObject):
                 self.failed.emit(str(error))
         self.cancelled.emit(item, old_generation)
 
-    def set_queue(self, items):
+    def set_queue(self, items, *, first_delay_ms=None):
         self._cancel(requeue=False)
         self.queue = deque(items)
-        self._arm()
+        self._arm(first_delay_ms)
 
     def set_enabled(self, enabled):
         if type(enabled) is not bool:

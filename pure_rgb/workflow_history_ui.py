@@ -98,7 +98,7 @@ class EditHistoryUI:
             if control.window() is self and not getattr(control, "_history_reset_bound", False):
                 control._history_reset_bound = True
                 control.resetStarted.connect(
-                    lambda control=control: self.begin_parameter_reset(control.label.text()))
+                    lambda control=control: self.begin_parameter_reset(control))
                 control.resetFinished.connect(self.end_parameter_reset)
         ready = bool(self.current_photo() and self.current_photo()["initial_job"]
                      and not self.tasks.busy)
@@ -118,16 +118,19 @@ class EditHistoryUI:
         if hasattr(self, "crop_button"):
             self.crop_button.setEnabled(ready)
 
-    def begin_parameter_reset(self, name):
+    def begin_parameter_reset(self, control):
         self.end_history_gesture()
         self.flush_advanced()
-        self.project.begin_edit("复位“" + name + "”")
+        self.project.begin_edit("复位“" + control.label.text() + "”")
+        if self._is_native_print_slider(control.slider):
+            self.begin_tone_drag(control.slider)
 
     def end_parameter_reset(self):
         try:
             self.flush_advanced()
         finally:
             self.project.end_edit()
+            self.end_tone_drag(immediate=True)
             self.sync_history_actions()
 
     def history_slider_event(self, watched, event):
@@ -160,7 +163,8 @@ class EditHistoryUI:
                 self.end_history_gesture()
                 self.project.begin_edit("调整“" + watched.parentWidget().label.text() + "”")
                 self._history_slider = watched
-            if kind == QEvent.Type.MouseButtonPress and self._tone_drag is not watched:
+            quick_key = kind == QEvent.Type.KeyPress and self._is_native_print_slider(watched)
+            if (kind == QEvent.Type.MouseButtonPress or quick_key) and self._tone_drag is not watched:
                 # A click on the slider may follow a wheel adjustment already
                 # grouped on this control. Continue its history, not its timer.
                 self._history_slider_timer.stop()
@@ -172,8 +176,10 @@ class EditHistoryUI:
             elif kind == QEvent.Type.Wheel and self._tone_drag is not watched:
                 self._history_slider_timer.start()
         elif finish and self._history_slider is watched:
-            if kind != QEvent.Type.MouseButtonRelease or self._tone_drag is not watched:
-                self.end_history_gesture()
+            # A held thumb emits sliderReleased after Qt consumes the event.
+            if kind == QEvent.Type.MouseButtonRelease and self._tone_drag is watched and watched.isSliderDown():
+                return
+            self.end_history_gesture(immediate_tone=kind in (QEvent.Type.KeyRelease, QEvent.Type.MouseButtonRelease))
 
     def end_history_gesture(self, *, immediate_tone=False):
         if not getattr(self, "_history_slider", None):

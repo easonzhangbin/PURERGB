@@ -22,7 +22,7 @@ def test_release_wedge_exercises_all_papers_and_the_full_strength_range():
 
 
 def test_release_wedge_rejects_an_unchanged_print(monkeypatch):
-    monkeypatch.setattr(NativeHeadroom, "render", lambda self, image, context, paper: paper(image, context))
+    monkeypatch.setattr(NativeHeadroom, "render", lambda self, image, context, paper, mask=None: paper(image, context))
     with pytest.raises(ValueError, match="more separation"):
         run_check()
 
@@ -31,8 +31,8 @@ def test_release_wedge_rejects_an_unchanged_print(monkeypatch):
 def test_release_wedge_rejects_chromatic_highlight_darkening(monkeypatch, green_change):
     original = NativeHeadroom._map
 
-    def green_channel_error(self, image, context, paper):
-        pixels = original(self, image, context, paper)
+    def green_channel_error(self, image, context, paper, mask=None):
+        pixels = original(self, image, context, paper, mask)
         pixels[..., 1] *= np.where(pixels.mean(axis=-1) > 0.55, 1 + self.strength * green_change, 1)
         return pixels
 
@@ -42,8 +42,8 @@ def test_release_wedge_rejects_chromatic_highlight_darkening(monkeypatch, green_
 
 
 def test_release_wedge_rejects_ev_being_ignored(monkeypatch):
-    def skip_ev(self, image, context, paper):
-        return self.headroom.render(image, context, paper)
+    def skip_ev(self, image, context, paper, mask=None):
+        return self.headroom.render(image, context, paper, mask)
 
     monkeypatch.setattr(NativePrintExposure, "render", skip_ev)
     with pytest.raises(ValueError, match="stacked -0.5 EV"):

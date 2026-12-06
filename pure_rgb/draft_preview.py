@@ -17,6 +17,9 @@ import uuid
 import numpy as np
 
 from .native import sha256
+from .metered_highlight_policy import (
+    highlight_evidence_fields, saved_metered_highlight_current, uses_metered_highlight_matte,
+)
 from .output_orientation import orient_reference, sample_oriented
 from .output_orientation_cache import (
     _color_recipe, cache_budget_bytes, cached_preview as cached_orientation_preview,
@@ -102,7 +105,17 @@ def saved_print_exposure_current(manifest):
 
 
 def _saved_color_valid(manifest, mode):
+    from .common_positive import saved_positive_curve_current
+
+    if not saved_positive_curve_current(manifest, mode):
+        return False
     if mode == "native":
+        from .native_headroom import saved_native_headroom_current, saved_tonal_exposure_current
+
+        if not saved_tonal_exposure_current(manifest) or not saved_native_headroom_current(manifest):
+            return False
+        if uses_metered_highlight_matte(manifest.get("recipe") or {}) and not saved_metered_highlight_current(manifest):
+            return False
         if uses_direct_highlight_recovery(manifest.get("recipe") or {}) and not saved_highlight_recovery_current(manifest):
             return False
         if not saved_print_exposure_current(manifest):
@@ -223,6 +236,13 @@ def _anchor_recipe(recipe, mode):
     result = _color_recipe(recipe, mode)
     for key in _FINISH_KEYS:
         result.pop(key, None)
+    if mode == "native" and recipe.get("common_positive_controls"):
+        from .native_headroom import native_tonal_evs
+        from .common_positive import TONAL_EV_KEYS
+
+        evs = native_tonal_evs(recipe)
+        if evs is not None:
+            result["common_positive_controls"] = {"version": 1, **dict(zip(TONAL_EV_KEYS, evs))}
     result.update(crop=False, exposure_ev=0.0)
     if recipe.get("source_mode") != "bw-single-v1":
         result["cool_tone"] = "conservative"
@@ -261,6 +281,7 @@ class DraftPreview:
 
         self.recipe = resolved_saved_recipe(self.manifest)
         self.spatial_snapshot = self.manifest.get("native_spatial_snapshot")
+        self.saved_highlight_evidence = None
         self.directory = Path(state_directory).resolve()
         self.anchor = None
         self.saved_session = None
@@ -341,6 +362,49 @@ class DraftPreview:
         return recipe, mode, full
 
     def render(self, request, *, allow_full_viewport=True):
+        frame = self._render_preview(request, allow_full_viewport=allow_full_viewport)
+        if (frame is not None and request.get("review_zonal_highlights") is True
+                and self.metering_receipt and not highlight_evidence_fields(self.metering_receipt)):
+            self._review_saved_highlights(request)
+        return frame
+
+    def _review_saved_highlights(self, request):
+        """Supply the new diagnostic for a previously rendered 0.2.8 frame on demand."""
+        from .density_preview_v44 import DensityPreviewCache
+        from .smart_metering import smart_pixel_support
+        from .workflow_ui_model import _metering_recipe_identity
+        from .zonal_highlights import legacy_highlight_evidence, smart_highlight_evidence
+
+        recipe = request["draft_recipe"]
+        if (request["mode"] != "native" or recipe.get("source_mode")
+                or recipe.get("measurement_method") not in ("zonal", "smart_zonal")
+                or _metering_recipe_identity(self.recipe) != _metering_recipe_identity(recipe)):
+            return
+        if self.saved_highlight_evidence is None:
+            smart = recipe.get("measurement_method") == "smart_zonal"
+            processing = self.manifest.get("smart_density_processing" if smart else "native_spatial_processing", {})
+            window = processing.get("metering_window")
+            if not window:
+                return
+            if self.density_preview is None:
+                self.density_preview = DensityPreviewCache(self)
+            source = self.density_preview.prepare_source().source
+            if smart:
+                from negpy.kernel.system.config import WorkspaceConfig
+
+                native = self.manifest.get("native_metering_window", {})
+                actual = all(window[k] == native.get(k) for k in ("log_dense", "log_thin"))
+                config = self.manifest.get("native_reference_config") if not actual else None
+                config = WorkspaceConfig.from_flat_dict(config or self.manifest["native_config"])
+                roi = self.manifest["roi"]
+                support = smart_pixel_support(source.shape, roi, recipe["smart_metering"]["metering"])
+                result = smart_highlight_evidence(source, roi, window, support, config)
+            else:
+                result = legacy_highlight_evidence(source, window, matrix=processing.get("effective_matrix"))
+            self.saved_highlight_evidence = result
+        self.metering_receipt["highlight_evidence"] = self.saved_highlight_evidence
+
+    def _render_preview(self, request, *, allow_full_viewport=True):
         from .diagnostics import span
         from .viewport_preview_v43 import (
             output_size_for_recipe, render_viewport, sample_full_viewport,
@@ -375,7 +439,9 @@ class DraftPreview:
                     return straightened
                 self.output_size = size
         else:
-            saved = self._saved_orientation(request, recipe, mode)
+            saved = self._saved_measurement_review(request, recipe, mode)
+            if saved is None:
+                saved = self._saved_orientation(request, recipe, mode)
             if saved is None and (not request.get("full_resolution")
                                   and (recipe.get("density_metering") or recipe.get("native_spatial_controls")
                                        or recipe.get("smart_metering"))):
@@ -589,11 +655,15 @@ class DraftPreview:
         """A full saved output with identity finishing is already the anchor."""
         if mode not in self.manifest["results"] or not _saved_color_valid(self.manifest, mode):
             return False
+        from .common_positive import TONAL_EV_KEYS, finishing_positive_controls
+
+        finish = finishing_positive_controls(self.recipe, mode)
         if (
             self.recipe["exposure_ev"] != 0
             or self.recipe.get("output_controls", {}).get(mode)
             or self.recipe.get("post_controls", {}).get(mode)
             or self.recipe.get("output_orientation")
+            or (finish and any(finish.get(key) for key in ("highlight", "shadow", "tone", *TONAL_EV_KEYS)))
         ):
             return False
         if (
@@ -671,6 +741,28 @@ class DraftPreview:
                   output_size=self.output_size)
         return frame
 
+    def _saved_measurement_review(self, request, recipe, mode):
+        """Review source-density contours over the authenticated, already finished print."""
+        if (not request.get("review_zonal_highlights") or mode != "native"
+                or recipe.get("measurement_method") not in ("zonal", "smart_zonal")
+                or any(request.get(key) for key in ("full_resolution", "tone_edit", "metering_edit",
+                                                     "interactive_edge", "crop_locator", "release_priority"))
+                or recipe != self.recipe or not _saved_color_valid(self.manifest, mode)):
+            return None
+        record = self.manifest["results"].get(mode)
+        if (not record or self.output_size is None or record.get("shape") != [*reversed(self.output_size), 3]
+                or record.get("icc_sha256") != self.manifest.get("icc_sha256")):
+            return None
+        from .output_orientation_cache import _saved_frame
+
+        pixels, icc = _saved_frame(self, mode)
+        self.sample_step = max(1, (max(self.output_size) + 1399) // 1400)
+        # The saved raster already includes crop, output direction and all print controls.
+        current = pixels[::self.sample_step, ::self.sample_step].copy()
+        self.reference_label = "已保存版本"
+        defer_comparison(self)
+        return current, current, icc
+
     def _saved_crop(self, recipe, mode, full):
         """Crop-only edits inside a saved canvas need no RAW/color preparation."""
         from .preview_grid import post_requires_full_grid
@@ -715,7 +807,9 @@ class DraftPreview:
 
         def _zone_receipt(processing):
             records = metering_zone_records(processing.get("metering_window") or {})
-            return {"zones": records} if records else {}
+            fields = {"zones": records} if records else {}
+            fields.update(highlight_evidence_fields(processing))
+            return fields
 
         if manifest["recipe"].get("measurement_method") == "smart_zonal":
             from .metering_hover_v45 import smart_receipt_fields
@@ -864,7 +958,7 @@ class DraftPreview:
     def _finish(pixels, recipe, mode, *, fit=False):
         from .common_positive import (
             apply_common_positive,
-            checked_common_positive_controls,
+            finishing_positive_controls,
         )
         from .cool_whitepoint_study import lift_codes
         from .gpu_positive_preview import preview_output_codes
@@ -872,9 +966,7 @@ class DraftPreview:
 
         # Same order as workflow_render.save(): common positive curve first,
         # then output controls, cool tone, then post controls.
-        common = checked_common_positive_controls(
-            recipe.get("common_positive_controls")
-        )
+        common = finishing_positive_controls(recipe, mode)
         if common:
             pixels = apply_common_positive(pixels, common)
         output = recipe.get("output_controls", {}).get(mode)

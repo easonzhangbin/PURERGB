@@ -55,6 +55,31 @@ def _content_digest(value):
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+def measurement_time(value):
+    try:
+        measured_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("分析时间无效，请重新分析 RAW 后导出。") from None
+    if measured_at.utcoffset() is None or measured_at.utcoffset().total_seconds() != 0:
+        raise ValueError("分析时间必须使用 UTC，请重新分析 RAW 后导出。")
+    return measured_at
+
+
+def measurement_ids(payload, generated_at):
+    """Use the same capture and analysis identities for writing and reading v1 reports."""
+    sources = [dict(channel=row["channel"], sha256=row["source"]["sha256"],
+                    size_bytes=row["source"]["size_bytes"]) for row in payload["readings"]]
+    capture_set_id = _content_digest(sources)
+    # Adjustment hints depend on confirmation and are not a new measurement.
+    measurements = [{k: v for k, v in row.items() if k not in ("adjustment_issue", "path")}
+                    for row in payload["readings"]]
+    identity = dict(capture_set_id=capture_set_id, generated_at=generated_at,
+                    region_xyxy_fraction=payload["region_xyxy_fraction"],
+                    capture_region_xyxy_fraction=payload["capture_region_xyxy_fraction"],
+                    flatfield=payload["flatfield"], readings=measurements)
+    return capture_set_id, _content_digest(identity)
+
+
 def _source_identity(path):
     """Hash the original file while the enclosing capture verifies its stat identity."""
     digest = hashlib.sha256()
@@ -457,29 +482,14 @@ class BalanceAnalysis:
             if row["channel"] != channel:
                 raise ValueError("联动报告需要按 R、G、B 顺序的测量。")
             row["source"] = _checked_source(row.get("source"))
-        try:
-            measured_at = datetime.fromisoformat(self.generated_at.replace("Z", "+00:00"))
-        except (ValueError, TypeError, AttributeError):
-            raise ValueError("分析时间无效，请重新分析 RAW 后导出。") from None
-        if measured_at.utcoffset() is None or measured_at.utcoffset().total_seconds() != 0:
-            raise ValueError("分析时间必须使用 UTC，请重新分析 RAW 后导出。")
+        measurement_time(self.generated_at)
         medians = [row["median"] for row in payload["readings"]]
         target = (float(np.median(medians)) if all(value is not None and math.isfinite(value)
                                                   and value > 0 for value in medians) else None)
-        sources = [dict(channel=row["channel"], sha256=row["source"]["sha256"],
-                        size_bytes=row["source"]["size_bytes"]) for row in payload["readings"]]
-        capture_set_id = _content_digest(sources)
-        # Adjustment hints depend on confirmation and are not a new measurement.
-        identity_readings = [{key: value for key, value in row.items()
-                              if key not in ("adjustment_issue", "path")}
-                             for row in payload["readings"]]
-        identity = dict(capture_set_id=capture_set_id, generated_at=self.generated_at,
-                        region_xyxy_fraction=payload["region_xyxy_fraction"],
-                        capture_region_xyxy_fraction=payload["capture_region_xyxy_fraction"],
-                        flatfield=payload["flatfield"], readings=identity_readings)
+        capture_set_id, analysis_id = measurement_ids(payload, self.generated_at)
         payload.update(schema=MEASUREMENT_SCHEMA, schema_version=MEASUREMENT_SCHEMA_VERSION,
                        producer="PURE RGB", producer_version=APP_VERSION,
-                       generated_at=self.generated_at, analysis_id=_content_digest(identity),
+                       generated_at=self.generated_at, analysis_id=analysis_id,
                        capture_set_id=capture_set_id,
                        target=dict(method="median", signal=target, pass_deviation_percent=5,
                                    retest_limit_percent=10))

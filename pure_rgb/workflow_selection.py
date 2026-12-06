@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QToolTip,
 )
 
-from .metering_hover_v45 import grid_hover, hover_text
+from .metering_hover_v45 import METERED_HIGHLIGHT_COLOR, grid_hover, hover_text
 from .selection_mapping_v43 import SelectionMapping
 from .workflow_crop_handles import CropHandles
 
@@ -140,7 +140,24 @@ class SelectionView(QGraphicsView):
         self.points, self.temporary = points, None
         self.temporary_shape = temporary_shape
         self.overlays, self.grid_document = deepcopy(list(overlays)), deepcopy(grid)
-        for shape, color in (() if geometry.get("preview_kind") == "crop-positive" else self.overlays):
+        visible = () if geometry.get("preview_kind") == "crop-positive" else self.overlays
+        highlights = QPainterPath()
+        for shape, color in visible:
+            if color == METERED_HIGHLIGHT_COLOR:
+                highlights.addPath(self.path(shape))
+        if not highlights.isEmpty():
+            # Adjacent source polygons represent one highlight. Remove their shared
+            # seams, keeping the holes, before stroking against bright or dark film.
+            outline = highlights.simplified()
+            for color, width in ((QColor(30, 18, 39, 190), 3.6), (QColor(METERED_HIGHLIGHT_COLOR), 1.8)):
+                pen = QPen(color, width)
+                pen.setCosmetic(True)
+                item = QGraphicsPathItem(outline, self.overlay_root)
+                item.setPen(pen)
+            item.setBrush(QColor(171, 115, 225, 30))
+        for shape, color in visible:
+            if color == METERED_HIGHLIGHT_COLOR:
+                continue
             pen = QPen(QColor(color), 1.8)
             pen.setCosmetic(True)
             if color == "#e7c06e":
@@ -291,11 +308,14 @@ class SelectionView(QGraphicsView):
             stroker.setWidth(14)
             priority = {"manual_exclusion": 0, "protected": 1,
                         "auto_exclusion": 2, "auto_candidate": 2,
-                        "include": 3, "roi": 4}
+                        "metered_highlight": 3, "include": 4, "roi": 5}
             regions = sorted(self.hover_model.get("regions", []),
                              key=lambda region: priority.get(region["kind"], 5))
-            paths = [(region, stroker.createStroke(transform.map(self.path(region["shape"]))))
-                     for region in regions]
+            paths = []
+            for region in regions:
+                shape = transform.map(self.path(region["shape"]))
+                hit_area = shape if region["kind"] == "metered_highlight" else stroker.createStroke(shape)
+                paths.append((region, hit_area))
             self._hover_cache = key, paths
         for region, border in self._hover_cache[1]:
             if border.contains(position):

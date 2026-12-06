@@ -53,7 +53,7 @@ def native_usm_supported(config):
 
 def render_frozen_sample(runner, source, *, rectangle=None, sample_step=1, certificate=None,
                          render_config=None, float_output=False, sampling_policy="point",
-                         print_ev=0.0):
+                         print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None):
     """Return exact RGB16 final-grid samples, or None for non-point finishing."""
     from negpy.domain.interfaces import PipelineContext
     from negpy.kernel.system.config import render_scale_factor
@@ -106,7 +106,8 @@ def render_frozen_sample(runner, source, *, rectangle=None, sample_step=1, certi
     # A fresh point engine cannot borrow a previous tile's stage arrays.
     engine = _SpatialEngine(runner._metrics, runner._sha256, log_domain=domain)
     key = json.dumps([runner._sha256, roi, sample_step, effective.to_dict()], sort_keys=True)
-    image = engine.process(sample, effective, key, context, print_ev=print_ev)
+    image = engine.process(sample, effective, key, context, print_ev=print_ev, metered_area=metered_area,
+                           headroom_strength=headroom_strength, tonal_evs=tonal_evs, source_rectangle=roi, sample_step=sample_step)
     if not np.isfinite(image).all() or image.shape != sample.shape:
         raise ValueError("Frozen point renderer returned invalid pixels")
     pixels = (np.ascontiguousarray(image, dtype=np.float32) if float_output else
@@ -405,7 +406,8 @@ class DensityPreviewCache:
         processing = smart_metering_receipt(self.certificate.source, roi, recipe, window, config=config)
         measured = processing["metering_window"]
         zones = metering_zone_records(measured)
-        receipt = dict(**smart_receipt_fields(measured), roi=list(roi), metering=document.get("metering"), automatic=document.get("automatic_avoidance"),
+        receipt = dict(**smart_receipt_fields(measured), highlight_evidence=processing["highlight_evidence"],
+                       roi=list(roi), metering=document.get("metering"), automatic=document.get("automatic_avoidance"),
                        report=processing.get("automatic_avoidance") or {})
         if zones:
             receipt["zones"] = zones
@@ -530,7 +532,7 @@ class DensityPreviewCache:
         found["runner"]._validate()
         return found
 
-    def _exact_usm_float(self, entry, runner, render_config, rectangle, step, *, print_ev=0.0):
+    def _exact_usm_float(self, entry, runner, render_config, rectangle, step, *, print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None):
         from .native_usm_sample_v46 import render_original_usm_band
 
         height, width = entry["source"].shape[:2]
@@ -539,11 +541,11 @@ class DensityPreviewCache:
         output = np.empty((len(ys), len(xs), 3), dtype=np.float32)
         rows = max(1, 1048576 // width)
         for start in sorted(set((ys // rows * rows).tolist())):
-            band_key = _key([runner._sha256, render_config.to_dict(), start, print_ev])
+            band_key = _key([runner._sha256, render_config.to_dict(), start, print_ev, metered_area, headroom_strength, tonal_evs])
             band = self.usm_bands.get(band_key)
             if band is None:
                 image, receipt = render_original_usm_band(
-                    runner, entry["source"], render_config, start, print_ev=print_ev
+                    runner, entry["source"], render_config, start, print_ev=print_ev, metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs
                 )
                 band = dict(image=np.frombuffer(image.tobytes(), dtype=np.float32).reshape(image.shape), receipt=receipt)
                 self.usm_bands[band_key] = band
@@ -564,25 +566,26 @@ class DensityPreviewCache:
         return output, working_icc_bytes()
 
     def _point_float(self, entry, runner, render_config, rectangle, step, key, *, exact=True,
-                     print_ev=0.0):
+                     print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None):
         """Private immutable F32 samples, before the high/float one-quantizer join."""
         runner._validate()
         entry["certificate"].validate(entry["source"], runner._identity)
         if entry["domain"] is not None:
             entry["domain"].validate()
         usm = native_usm_supported(render_config)
-        key = _key([key, render_config.to_dict(), rectangle, step, exact if usm else True, print_ev])
+        key = _key([key, render_config.to_dict(), rectangle, step, exact if usm else True, print_ev, metered_area, headroom_strength, tonal_evs])
         found = self.float_samples.get(key)
         if found is None:
             if usm and exact:
                 image, icc = self._exact_usm_float(
-                    entry, runner, render_config, rectangle, step, print_ev=print_ev
+                    entry, runner, render_config, rectangle, step, print_ev=print_ev,
+                    metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs
                 )
             else:
                 image, icc, _ = render_frozen_sample(runner, entry["source"],
                     rectangle=rectangle, sample_step=step, certificate=entry["certificate"],
                     render_config=render_config, float_output=True,
-                    sampling_policy="screen-usm" if usm else "point", print_ev=print_ev)
+                    sampling_policy="screen-usm" if usm else "point", print_ev=print_ev, metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs)
                 self.native_sample_pixels += int(image.shape[0] * image.shape[1])
                 if runner is entry["runner"]:
                     self.base_sample_render_calls += 1
@@ -614,12 +617,13 @@ class DensityPreviewCache:
         return item
 
     def _native_join_sample(self, entry, render_config, reference, highlight, point, rectangle, step, *,
-                            exact=True, print_ev=0.0):
+                            exact=True, print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None):
         from negpy.kernel.image.logic import _to_uint16_jit
         from .highlight_sample_v46 import compose_native_sample
 
         image, icc = self._point_float(
-            entry, entry["runner"], render_config, rectangle, step, entry["key"], exact=exact, print_ev=print_ev
+            entry, entry["runner"], render_config, rectangle, step, entry["key"], exact=exact, print_ev=print_ev,
+            metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs
         )
         ref = None
         if reference is not None:
@@ -717,7 +721,7 @@ class DensityPreviewCache:
         return self.references[key]["pixels"] if share else reference.copy()
 
     def try_render(self, request, recipe, mode):
-        from .native_headroom import native_local_highlight, print_exposure_receipt
+        from .native_headroom import native_local_highlight, native_tonal_evs, native_tonal_receipt, print_exposure_receipt
         from .preview_grid import post_requires_full_grid
         from .professional_controls import native_print_ev
         from .workspace import output_rectangle
@@ -760,6 +764,7 @@ class DensityPreviewCache:
         highlight = native_local_highlight(recipe) if mode == "native" else None
         point = recipe.get("native_float_controls") if mode == "native" else None
         print_ev = native_print_ev(recipe) if mode == "native" else 0.0
+        tonal_evs = native_tonal_evs(recipe) if mode == "native" else None
         if highlight and highlight.get("automatic_reference"):
             from .highlight_workflow import resolve_spatial_highlight_reference
             from .metering_snapshot import restore_zonal_metering
@@ -783,11 +788,22 @@ class DensityPreviewCache:
                 native_screen_radius=render_config.lab.sharpen_radius / step)
         self.owner.processor = self.session.processor
         self._progress("sampled_native", 0.72, "正在生成当前画面的清晰预览…")
+        from .native_headroom import metered_headroom, native_headroom_active
+        area, strength = metered_headroom(recipe) if mode == "native" and native_headroom_active(recipe) else (None, 0.)
+        old_area = area and area["version"] == 1
+        if (old_area or not interactive) and "highlight_evidence" not in entry:
+            from .zonal_highlights import legacy_highlight_evidence
+
+            entry["highlight_evidence"] = legacy_highlight_evidence(entry["source"], entry["snapshot"]["window"])
+        if old_area:
+            from .metered_highlights import upgraded_area
+
+            area = upgraded_area(area, entry["highlight_evidence"])
         color_doc = (recipe.get("nikon_research_controls") if mode == "cool-shared-rgb"
                      else recipe.get("flex_research_controls") if mode == "flex-endpoint" else None)
         sample_key = _key([entry["key"], mode, color_doc,
                           render_config.to_dict() if mode != "flex-endpoint" else None,
-                          phase_roi, step, direction, highlight, point, exact_neighborhood if usm else True, print_ev])
+                          phase_roi, step, direction, highlight, point, exact_neighborhood if usm else True, print_ev, area, strength, tonal_evs])
         cached = self.samples.get(sample_key)
         icc = None
         if cached is None:
@@ -806,11 +822,11 @@ class DensityPreviewCache:
             elif mode == "native" and (highlight or point or usm):
                 pixels, icc, joined = self._native_join_sample(
                     entry, render_config, reference_entry, highlight, point, phase_roi, step,
-                    exact=exact_neighborhood, print_ev=print_ev)
+                    exact=exact_neighborhood, print_ev=print_ev, metered_area=area, headroom_strength=strength, tonal_evs=tonal_evs)
             else:
                 result = render_frozen_sample(entry["runner"], entry["source"],
                     rectangle=phase_roi, sample_step=step, certificate=entry["certificate"],
-                    render_config=render_config, print_ev=print_ev)
+                    render_config=render_config, print_ev=print_ev, metered_area=area, headroom_strength=strength, tonal_evs=tonal_evs)
                 if result is None:
                     return None
                 pixels, icc, _ = result
@@ -848,6 +864,7 @@ class DensityPreviewCache:
         from .metering_hover_v45 import metering_zone_records
 
         self.owner.metering_receipt = deepcopy(dict(roi=list(entry["window"].analysis.roi),
+            **({"highlight_evidence": entry["highlight_evidence"]} if "highlight_evidence" in entry else {}),
             metering=doc["metering"], automatic=doc.get("automatic_avoidance"),
             report=entry["snapshot"]["automatic_result"] or {},
             zones=metering_zone_records(entry["snapshot"]["window"]),
@@ -883,6 +900,8 @@ class DensityPreviewCache:
             exact_leaf_hits=entry["certificate"].leaf_hits, exact_leaf_misses=entry["certificate"].leaf_misses,
             density_domain="native-c41-sdk-unmixed-log-density-v45" if entry["domain"] else "linear-selected-sensor-bands",
             measurement_window=deepcopy(entry["snapshot"]["window"]))
+        if tonal_evs:
+            self.last_receipt["native_tonal_exposure"] = native_tonal_receipt(tonal_evs)
         if print_ev:
             self.last_receipt["native_print_exposure"] = print_exposure_receipt(print_ev)
         self._progress("sampled_encode", 0.94, "预览处理完成，正在准备屏幕显示…")

@@ -27,11 +27,13 @@ _SIMPLE_RAW_PIXELS = 25_000_000
 
 def remaining_export_items(request, report):
     """Retain only failed frozen items after a complete worker receipt."""
-    failed = {error["id"] for error in report["errors"]}
+    failed = {(error["id"], error["mode"], error["destination"]) for error in report["errors"]
+              if "mode" in error and "destination" in error}
+    legacy_failed = {error["id"] for error in report["errors"] if "destination" not in error}
     delivered = {(entry["id"], entry["mode"], entry["path"]) for entry in report["saved"]}
     return [
         deepcopy(item) for item in request["items"]
-        if item["id"] in failed
+        if (item["id"] in legacy_failed or (item["id"], item["mode"], item["destination"]) in failed)
         and (item["id"], item["mode"], item["destination"]) not in delivered
     ]
 
@@ -273,7 +275,7 @@ def _export_item(item, index, total, root, report_progress):
                             "item_fraction",
                             None,
                             fraction=float(response.get("fraction", 0)),
-                            message="按当前参数生成全尺寸 TIFF："
+                            message=f"{Path(item['destination']).name} · "
                             + response.get("message", ""),
                         )
                 code = process.wait()
@@ -399,7 +401,7 @@ def export_batch(request, progress):
                 {
                     "type": "progress",
                     "fraction": min(1.0, fraction_sum[0] / total),
-                    "message": f"导出 {index + 1}/{total}：{item['id']}",
+                    "message": f"导出 {index + 1}/{total} · {Path(item['destination']).name}",
                 }
             )
         try:
@@ -414,7 +416,8 @@ def export_batch(request, progress):
                 "export_item_error", error, sample=item["id"], mode=item["mode"]
             )
             with lock:
-                report["errors"].append({"id": item["id"], "message": str(error)})
+                report["errors"].append({"id": item["id"], "mode": item["mode"],
+                                         "destination": item["destination"], "message": str(error)})
         with lock:
             done[0] += 1
             fraction_sum[0] += 1.0 - fractions[index]

@@ -44,6 +44,7 @@ SCHEMA = "pure-rgb-native-spatial-v30"
 SCOPE = "frozen-meter-identity-full-source-spatial-cpu-v1"
 _PRE_PRINT_EV_ENGINE = "f153b14009e3bc767eaecc42985a7dff15df8620cd16083eac561b471e0b77b1"
 _FIRST_PRINT_EV_ENGINE = "51056158c88dbd3c36096e54ad269f1fd513628ee487d750682381b920f0c802"
+_BUILD78_ENGINE = "df33962d288c3972ed07f071db20c4a53568a1a806d5f3a2b10e84e6a2431b98"
 MAX_JSON_BYTES = 4 * 1024 * 1024
 LAB_RANGES = {
     "clahe_strength": (0, 1),
@@ -229,25 +230,37 @@ def _render_configuration(meter, render):
 class _SpatialEngine(_FrozenEngine):
     _print_exposure = None
 
-    def process(self, img, settings, source_hash, context=None, *, print_ev=0.0):
-        if print_ev == 0:
+    def process(self, img, settings, source_hash, context=None, *, print_ev=0.0,
+                metered_area=None, headroom_strength=0., tonal_evs=None, source_rectangle=None, sample_step=1):
+        if print_ev == 0 and not headroom_strength and not tonal_evs:
             return super().process(img, settings, source_hash, context)
         from .native_headroom import NativePrintExposure
 
-        self._print_exposure = NativePrintExposure(settings, print_ev)
+        from .metered_highlights import scope_weights
+
+        source_shape = (*context.original_size, 3)
+        self._scope_mask = scope_weights(metered_area, source_shape, source_rectangle, sample_step) if headroom_strength else None
+        if self._scope_mask is not None and self._scope_mask.shape != img.shape[:2]:
+            raise ValueError("高光作用区与印相采样位置不匹配")
+        self._scope_identity = _digest(metered_area) if metered_area else None
+        base = metered_area.get("base_strength", 0.) if metered_area else 0.
+        self._print_exposure = NativePrintExposure(settings, print_ev, strength=headroom_strength,
+                                                   base_strength=base, tonal_evs=tonal_evs)
+        self._tonal_evs = tonal_evs
         try:
             return super().process(img, settings, source_hash, context)
         finally:
             self._print_exposure = None
+            self._scope_mask = None
 
     def _run_stage(self, img, config, cache_field, processor_fn, context, pipeline_changed):
         exposure = self._print_exposure
         if cache_field == "exposure" and exposure is not None:
-            config = (config, exposure.ev)
+            config = (config, exposure.ev, exposure.headroom.strength, self._scope_identity, self._tonal_evs)
             original_print = processor_fn
 
             def render_print(pixels, ctx):
-                return exposure.render(pixels, ctx, original_print)
+                return exposure.render(pixels, ctx, original_print, self._scope_mask)
 
             processor_fn = render_print
         return super()._run_stage(img, config, cache_field, processor_fn, context, pipeline_changed)
@@ -505,7 +518,7 @@ class NativeSpatialCPU:
             ),
             "Spatial snapshot checksum changed",
         )
-        from .film_density_domain_v45 import _FIRST_PRINT_EV_ADAPTER, _PRE_PRINT_EV_ADAPTER
+        from .film_density_domain_v45 import _BUILD78_ADAPTER, _FIRST_PRINT_EV_ADAPTER, _PRE_PRINT_EV_ADAPTER
 
         current_runtime = _runtime()
         compatible_engines = (
@@ -513,6 +526,7 @@ class NativeSpatialCPU:
             ("0dddc5b5a00b0c39fd8c160afb4e17e1a54a8990d703b92140b9fff1eb9b7362", _PRE_PRINT_EV_ADAPTER),
             (_PRE_PRINT_EV_ENGINE, _PRE_PRINT_EV_ADAPTER),
             (_FIRST_PRINT_EV_ENGINE, _FIRST_PRINT_EV_ADAPTER),
+            (_BUILD78_ENGINE, _BUILD78_ADAPTER),
         )
         previous_runtimes = [
             {**current_runtime, "files": {**current_runtime["files"],
@@ -561,7 +575,7 @@ class NativeSpatialCPU:
         *,
         prefer_gpu=False,
         cache_stages=True,
-        print_ev=0.0,
+        print_ev=0.0, metered_area=None, headroom_strength=0., tonal_evs=None,
     ):
         _require(prefer_gpu is False, "Spatial replay supports CPU only")
         _require(type(cache_stages) is bool, "cache_stages must be boolean")
@@ -583,7 +597,8 @@ class NativeSpatialCPU:
         )
         before = self.base_normalization_runs
         try:
-            image = self._engine.process(source, self._effective, self._sha256, context, print_ev=print_ev)
+            image = self._engine.process(source, self._effective, self._sha256, context, print_ev=print_ev,
+                                         metered_area=metered_area, headroom_strength=headroom_strength, tonal_evs=tonal_evs)
         finally:
             _check_source(source, self._identity)
             self._validate()

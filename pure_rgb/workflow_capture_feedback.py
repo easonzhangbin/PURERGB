@@ -77,6 +77,11 @@ class ColdCaptureFeedback:
         # Crop, ROI, RAW exposure in native_controls, and native headroom remain dependencies.
         finish = {"exposure_ev", "output_controls", "post_controls", "common_positive_controls", "output_orientation"}
         dependencies = {key: value for key, value in recipe.items() if key not in finish}
+        if recipe.get("common_positive_controls"):
+            from .native_headroom import native_tonal_evs
+
+            if (evs := native_tonal_evs(recipe)) is not None:
+                dependencies["native_tonal_evs"] = evs
         # A repaired settled image can supply its upstream base only when its
         # repair was actually replayed. The next gesture must validate the plan again.
         receipt = context.get("repair_plan_sha256")
