@@ -184,9 +184,12 @@ class DensityPreviewCache:
     def _source_descriptor(owner):
         from .workspace import source_recipe_identity
 
+        receipt = owner.manifest.get("raw_import_receipt") or {}
         return _key([
             source_recipe_identity(owner.recipe),
             owner.records, owner.manifest.get("calibration"), owner.manifest["source_shape"],
+            receipt.get("source_pixels_sha256"), receipt.get("geometry_token"),
+            getattr(owner, "offline_raw_paths", ()),
         ])
 
     def rebind(self, owner):
@@ -227,7 +230,12 @@ class DensityPreviewCache:
 
             self._progress("source_prepare", 0.05, "正在读取原始素材，后续选区复用同一来源…")
             session = self.owner.saved_session
-            if session is None or session.processor is None:
+            if getattr(self.owner, "offline_raw_paths", ()):
+                from .offline_preview import open_capture
+
+                session, decoded_certificate = open_capture(self.owner)
+                self.source_prepare_calls += 1
+            elif session is None or session.processor is None:
                 recipe = self.owner.recipe
                 manifest = self.owner.manifest
                 preconfigured = None

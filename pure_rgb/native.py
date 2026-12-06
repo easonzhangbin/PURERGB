@@ -36,15 +36,31 @@ def check_baseline():
         raise ValueError("NegPy must match the clean, pinned 0.68 baseline")
 
 
+def triplet_decode_config(green, blue):
+    from negpy.features.rgbscan.models import RgbScanConfig
+    from negpy.features.retouch.models import RetouchConfig
+    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
+    return replace(
+        DEFAULT_WORKSPACE_CONFIG,
+        process=replace(
+            DEFAULT_WORKSPACE_CONFIG.process,
+            linear_raw=True,
+            highlight_reconstruction=0,
+        ),
+        rgbscan=RgbScanConfig(
+            enabled=True, green_path=green, blue_path=blue
+        ),
+        retouch=RetouchConfig(),
+    )
+
+
 def open_triplet(
     paths, *, raw_import="legacy-v1", registration_check=None, configure_source=None,
     decode_cache=None, lens_correction=False, chromatic_aberration=False, lens_profile=None,
     frozen_roles=None,
 ):
     from negpy.features.rgbscan.logic import place_triplet
-    from negpy.features.rgbscan.models import RgbScanConfig
-    from negpy.features.retouch.models import RetouchConfig
-    from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
     from .raw_import import (
         create_processor,
         probe_for_policy,
@@ -91,18 +107,7 @@ def open_triplet(
     ]
     if frozen_roles is not None and records != frozen_roles:
         raise ValueError("已导入的通道记录与当前 RAW 不一致，请重新导入")
-    config = replace(
-        DEFAULT_WORKSPACE_CONFIG,
-        process=replace(
-            DEFAULT_WORKSPACE_CONFIG.process,
-            linear_raw=True,
-            highlight_reconstruction=0,
-        ),
-        rgbscan=RgbScanConfig(
-            enabled=True, green_path=green, blue_path=blue
-        ),
-        retouch=RetouchConfig(),
-    )
+    config = triplet_decode_config(green, blue)
     processor = create_processor(
         raw_import,
         **({"lens_correction": True} if lens_correction else {}),

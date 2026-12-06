@@ -406,10 +406,15 @@ def freeze_render_request(recipe, *, file_hash=None):
         recipe.setdefault("cool_tone", "soft-shoulder")
     recipe = checked_recipe(recipe)
     roles = ("BW",) if is_bw_recipe(recipe) else "RGB"
-    inputs = [
-        {"role": role, "path": path, "sha256": file_hash(path)}
-        for role, path in zip(roles, recipe["raw"])
-    ]
+    inputs = []
+    for role, path in zip(roles, recipe["raw"]):
+        try:
+            digest = file_hash(path)
+        except FileNotFoundError as error:
+            raise ValueError(
+                f"找不到 {role} 通道原始 RAW，无法生成新的完整成片。请接回磁盘或将原件放回 {path} 后重试。"
+            ) from error
+        inputs.append({"role": role, "path": path, "sha256": digest})
     calibration = None
     if recipe["flatfield"]:
         path = str(Path(recipe["flatfield"]).resolve(strict=True))

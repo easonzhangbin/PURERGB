@@ -222,7 +222,7 @@ def _rebind(processor, meta, source, file_path, params):
 
 def restore_source(
     processor, manifest, recipe, config_document, reference_shape, file_path, params,
-    *, frozen=False,
+    *, frozen=False, offline=False,
 ):
     """Restore a validated decode, with its certificate if requested, or return None."""
     if not _enabled():
@@ -240,7 +240,11 @@ def restore_source(
     if not data_path.is_file() or not meta_path.is_file():
         event("decoded_cache_miss", reason="absent")
         return None
+    if offline and (not frozen or data_path.is_symlink() or meta_path.is_symlink()
+                    or recipe.get("raw_import", LEGACY_IMPORT) == LEGACY_IMPORT):
+        return None
     certificate = None
+    binding = False
     try:
         with meta_path.open("rb") as stream:
             meta = pickle.load(stream)
@@ -286,11 +290,18 @@ def restore_source(
                          or not _mono_receipt_current(receipt)))
             ):
                 raise ValueError("decoded cache import receipt differs")
-        _rebind(processor, meta, source, file_path, params)
-    except (OSError, EOFError, ValueError, KeyError, TypeError, pickle.UnpicklingError):
+        binding = True
+        if offline:
+            processor.bind_capture(meta, source, manifest, file_path, params)
+        else:
+            _rebind(processor, meta, source, file_path, params)
+    except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, pickle.UnpicklingError):
         if certificate is not None:
             certificate.close()
-        _drop(data_path, meta_path)
+        # A source drive may disappear after the caller's initial check.
+        # A failed SDK rebind then says nothing about the stored linear pixels.
+        if not offline and (not binding or all(Path(r["path"]).is_file() for r in manifest["inputs"])):
+            _drop(data_path, meta_path)
         event("decoded_cache_miss", reason="invalid")
         return None
     # Prewarm certificates bind the identity of both published files. Track

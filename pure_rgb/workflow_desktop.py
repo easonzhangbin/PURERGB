@@ -5826,6 +5826,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 images[1],
                 ENGINES[(context or {}).get("engine", self.project.photo()["engine"])]
                 + native_caption
+                + (" · RAW 离线" if preview_quality.get("offline_raw") else "")
                 + (" · 方向预览" if preview_quality.get("orientation_proxy") else
                    " · 裁切预览" if preview_quality.get("crop_proxy") else
                    " · 交互预览" if preview_quality.get("approximate") else "")
@@ -5884,11 +5885,15 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if matches:
                 self.show_preview_notice()
                 quality = context.get("preview_quality", {})
+                label = quality.get("label") or "预览已更新"
+                if quality.get("offline_raw"):
+                    label += " · RAW 离线，生成新的完整成片前请接回原文件"
                 if activity is None or owns_activity():
-                    self.status_message((quality.get("label") or "预览已更新")
-                                        + " · 调整已自动保存，除尘或导出时生成完整成片。")
+                    status = (" · 调整已自动保存" if quality.get("offline_raw")
+                              else " · 调整已自动保存，除尘或导出时生成完整成片。")
+                    self.status_message(label + status)
                 if activity is not None and owns_activity():
-                    activity.finish(result_token, message=quality.get("label") or "预览已更新")
+                    activity.finish(result_token, message=label)
             else:
                 self.mark_preview_pending()
                 if activity is not None and owns_activity():

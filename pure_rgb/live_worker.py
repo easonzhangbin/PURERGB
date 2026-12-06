@@ -1236,15 +1236,17 @@ def main():
                     event("preview_metering_sidecar", token=request["token"],
                           bytes=metering_path.stat().st_size, zones=len(metering.get("zones", ())))
             incoming.check()
-            visible_binding = None
-            if (desktop and not interactive and not (quality or {}).get("approximate")
-                    and hasattr(session, "visible_engine_binding")):
-                visible_binding = session.visible_engine_binding(request)
-            capture_binding = None
-            if desktop and not interactive and not request.get("viewport") and isinstance(session, DraftPreview):
-                from .native_capture_proxy import capture_binding_for_display
+            offline_raw = bool(getattr(session, "offline_raw_paths", ()))
+            if offline_raw:
+                quality = {**(quality or {}), "offline_raw": True}
+            visible_binding = capture_binding = None
+            if desktop and not interactive and not offline_raw:
+                if not (quality or {}).get("approximate") and hasattr(session, "visible_engine_binding"):
+                    visible_binding = session.visible_engine_binding(request)
+                if not request.get("viewport") and isinstance(session, DraftPreview):
+                    from .native_capture_proxy import capture_binding_for_display
 
-                capture_binding = capture_binding_for_display(session)
+                    capture_binding = capture_binding_for_display(session)
             emit(
                 type="result",
                 token=request["token"],
@@ -1296,10 +1298,14 @@ def main():
                 error,
                 token=token,
             )
+            message = str(error)
+            if (isinstance(error, FileNotFoundError) and error.filename
+                    and Path(error.filename).suffix.lower() in {".rw2", ".dng"}):
+                message = f"当前预览需要原始 RAW。请接回磁盘或将原件放回 {error.filename} 后重试。"
             emit(
                 type="error",
                 token=token,
-                message=str(error),
+                message=message,
             )
         finally:
             if not delivered:

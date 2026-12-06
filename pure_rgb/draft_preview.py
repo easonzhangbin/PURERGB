@@ -314,10 +314,18 @@ class DraftPreview:
                     source_records.append(dict(path=calibration["gain_path"], sha256=calibration["gain_sha256"]))
                 elif calibration["gain_sha256"] != calibration["sha256"]:
                     raise ValueError("平场增益身份与同一路径的来源不一致")
+        self.offline_raw_paths = ()
+        missing = []
         previous = authenticated_inputs or {}
         for record in source_records:
             path, digest = record["path"], record["sha256"]
-            before = _identity(path)
+            try:
+                before = _identity(path)
+            except FileNotFoundError:
+                if record not in self.records:
+                    raise
+                missing.append(path)
+                continue
             if (
                 (previous.get((path, digest)) != before and sha256(path) != digest)
                 or _identity(path) != before
@@ -325,6 +333,7 @@ class DraftPreview:
                 raise ValueError("草稿预览的原始来源发生变化")
             self.identities[path] = before
             self.authenticated_inputs[path, digest] = before
+        self.offline_raw_paths = tuple(missing)
 
     def visible_engine_binding(self, request):
         recipe = request["draft_recipe"]
@@ -354,8 +363,29 @@ class DraftPreview:
             "draft_calibration", self.manifest.get("calibration")
         ) != self.manifest.get("calibration"):
             raise ValueError("草稿平场记录与已认证清单不一致")
-        for path, identity in self.identities.items():
-            if _identity(path) != identity:
+        missing = []
+        for record in self.records:
+            path, digest = record["path"], record["sha256"]
+            try:
+                current = _identity(path)
+            except FileNotFoundError:
+                missing.append(path)
+                self.identities.pop(path, None)
+                self.authenticated_inputs.pop((path, digest), None)
+                continue
+            if path not in self.identities:
+                if sha256(path) != digest or _identity(path) != current:
+                    raise ValueError(f"重新连接的 RAW 与原始导入不一致：{path}")
+                self.identities[path] = current
+                self.authenticated_inputs[path, digest] = current
+            elif self.identities[path] != current:
+                raise ValueError("原始来源状态发生变化，请重新导入")
+        if tuple(missing) != self.offline_raw_paths:
+            self.close()
+            self.offline_raw_paths = tuple(missing)
+        calibration = self.manifest.get("calibration") or {}
+        for path in {calibration.get("path"), calibration.get("gain_path")}:
+            if path in self.identities and _identity(path) != self.identities[path]:
                 raise ValueError("原始来源状态发生变化，请重新导入")
         if recipe.get("source_mode") == "bw-single-v1" and mode != "native":
             raise ValueError("黑白草稿仅支持原生预览")
@@ -567,6 +597,10 @@ class DraftPreview:
             if self.anchor is not None:
                 self.anchor.pop("pixels", None)
             if self.saved_session is None:
+                if self.offline_raw_paths:
+                    from .offline_preview import source_unavailable
+
+                    raise source_unavailable(self.offline_raw_paths, requires_raw=True)
                 self.saved_session = Session(self.path, self.digest, self.directory)
             self.reference_label = "已保存版本"
             self.metering_receipt = self._metering_receipt(self.manifest, mode)
@@ -867,6 +901,10 @@ class DraftPreview:
             self.anchor = None
 
     def _build_anchor(self, recipe, mode, key):
+        if self.offline_raw_paths:
+            from .offline_preview import source_unavailable
+
+            raise source_unavailable(self.offline_raw_paths, requires_raw=True)
         from .workflow_render import render
         from .live_worker import emit
 

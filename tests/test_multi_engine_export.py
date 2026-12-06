@@ -185,6 +185,18 @@ def test_partial_same_photo_conflict_retries_only_that_engine(tmp_path, export_s
     assert Path(done["saved"][0]["path"]).read_bytes() == Path(export_source["path"]).read_bytes()
 
 
+def test_full_render_names_missing_raw_and_does_not_submit_job(tmp_path):
+    project = WorkflowProject(tmp_path / "offline-project", create=True)
+    paths = [tmp_path / f"band-{band}.RW2" for band in "RGB"]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+    project.add_photo([str(path) for path in paths], "rgb")
+    paths[1].unlink()
+    with pytest.raises(ValueError, match=r"G 通道原始 RAW.*band-G\.RW2"):
+        project.enqueue()
+    assert project.workspace.data["jobs"] == []
+
+
 def test_unavailable_engine_names_the_failed_version_without_mutating_project(project, tmp_path, monkeypatch):
     def missing_flex():
         raise ValueError("Flex 已验证资源配方不可用")
