@@ -51,10 +51,10 @@ from .live_worker import EDITING_DOCUMENT_KEYS  # noqa: E402
 from .native import sha256  # noqa: E402
 from .native_headroom import (  # noqa: E402
     HEADROOM_CONTROL, HEADROOM_STRENGTH, headroom_selected, native_headroom_active,
-    native_headroom_strength, native_headroom_supported, native_tonal_supported,
+    native_headroom_strength, native_headroom_supported, native_tonal_evs, native_tonal_supported,
 )
 from .positive_post import HUE_SPEC, TEMPERATURE_SPEC  # noqa: E402
-from .professional_controls import NATIVE_SPECS, PRINT_EXPOSURE_SPEC  # noqa: E402
+from .professional_controls import NATIVE_SPECS, PRINT_EXPOSURE_SPEC, auto_sharpen_enabled  # noqa: E402
 from .preview_ui import Canvas, Work, display_image, prepare_plugins  # noqa: E402
 from .tasks import Tasks  # noqa: E402
 from .workflow_glass import (  # noqa: E402
@@ -559,6 +559,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.live.invalidate(self.token)
         self.set_preview_updating(False)
         self.mark_preview_pending()
+        if (self.step in (2, 3, 4) and self.geometry_role is None and not self.tasks.busy
+                and self._tone_drag is None and self._history_slider is None
+                and self.current_photo() and self.current_photo()["initial_job"]
+                and self.restore_retained_fit(preserve_view=True)):
+            self.preview_timer.stop()
+            return
         self.begin_preview_activity(self.token, "正在准备当前调整…", stage="debounce")
         # A warm session reuses its transient anchor; waiting the full cold
         # debounce only adds latency to every slider tick.
@@ -749,7 +755,17 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if self._tone_drag is not None:
             self.request_preview(tone_edit=True, interactive_edge=self._tone_drag_edge(self._tone_drag))
         else:
-            self.request_preview(tone_edit=True)
+            photo = self.current_photo()
+            recipe = self.project.recipe() if photo and photo["engine"] == "native" else {}
+            previous = (self.shown_context or {}).get("recipe") or {}
+            if (auto_sharpen_enabled(recipe) and recipe.get("measurement_method") in ("negpy", "smart_zonal")
+                    and (previous.get("native_controls") != recipe.get("native_controls")
+                         or native_tonal_evs(previous) != native_tonal_evs(recipe))
+                    and self.canvas.fit_mode and self._can_show_tone_frame() and not self.compare.isChecked()
+                    and not self.project.repair_context(recipe=recipe)):
+                self.request_preview(tone_edit=True, interactive_edge=448, engine_proxy=True, refine_tone=True)
+            else:
+                self.request_preview(tone_edit=True)
 
     def _tone_drag_edge(self, slider):
         engine = self.project.photo()["engine"]
@@ -3249,13 +3265,13 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.preview_timer.start()
         self.schedule_import_preview()
 
-    def restore_retained_fit(self, *, engine_switch=False):
+    def restore_retained_fit(self, *, preserve_view=False):
         from .workflow_retained_fit import fit_key
 
         if not self.retained_fits.root.is_dir():
             return False
         try:
-            recipe = self.project.prepare_highlight_reference() if engine_switch else self.project.recipe()
+            recipe = self.project.prepare_highlight_reference() if preserve_view else self.project.recipe()
             repair = self.project.repair_context(recipe=recipe)
             context = self.preview_context(recipe=recipe, repair_plan=repair)
             review = (self.step == 2 and context["engine"] == "native"
@@ -3264,6 +3280,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         except (ValueError, OSError):
             return False
         frame = self.retained_fits.latest(key, review=review)
+        if frame is None and review:
+            edit_key = fit_key(self.project.preview_base(), context, repair, self.native_fit_edge)
+            frame = self.retained_fits.latest(edit_key, require_review_evidence=True)
         if frame is None:
             return False
         if (self.step == 2 and context["engine"] == "native"
@@ -3271,7 +3290,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 and not frame["context"].get("review_zonal_highlights")):
             return False
         context.update(frame["context"], retained_fit=frame["key"], retained_metering=frame.get("metering"))
-        self.load_records(*frame["records"], context=context, reset=not engine_switch, sample_step=frame["step"])
+        self.load_records(*frame["records"], context=context, reset=not preserve_view, sample_step=frame["step"])
         return True
 
     def import_preview_context(self):
@@ -4856,8 +4875,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 return
             self.finish_selection()
             self.project.set_recipe(recipe, label="拉直")
+            from .workflow_crop_preview import show_straighten_feedback, submit_crop_fit_preview
+
+            show_straighten_feedback(self, self.project.recipe())
             self.sync_controls()
-            from .workflow_crop_preview import submit_crop_fit_preview
 
             if submit_crop_fit_preview(self):
                 return
@@ -5359,7 +5380,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
         if self.step == 3 and restore_visible_engine_preview(self):
             return
-        if self.step in (2, 3) and self.restore_retained_fit(engine_switch=True):
+        if self.step in (2, 3) and self.restore_retained_fit(preserve_view=True):
             return
         job = self.project.saved_job()
         if job and not self.project.dirty(saved=job):
@@ -5373,7 +5394,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.request_preview()
 
     def request_preview(self, full=False, *, tone_edit=False, interactive_edge=None, settled_drag=False,
-                        engine_proxy=False, released_proxy=False):
+                        engine_proxy=False, released_proxy=False, refine_tone=False):
         self.preview_timer.stop()
         self.tone_preview_timer.stop()
         self.tone_settle_timer.stop()
@@ -5438,6 +5459,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 fit_context["fit_cache_key"] = self.retained_fits.variant(base_key, tone_edit)
             if engine_proxy:
                 self.preview_contexts[self.token]["engine_proxy"] = True
+                if refine_tone:
+                    self.preview_contexts[self.token]["refine_tone"] = True
             elif tone_edit:
                 self.preview_contexts[self.token]["tone_edit"] = True
             if settled_drag:
@@ -5577,6 +5600,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         label = None
         if context.get("preview_quality", {}).get("repair_deferred") is True:
             label = _TONE_REPAIR_SETTLING if released else _TONE_REPAIR_PENDING
+        elif context.get("preview_quality", {}).get("auto_sharpen_deferred"):
+            label = "快速预览 · 自动锐化待更新"
         self.canvas.set_interactive_image(image, label, keep_view=True)
         self.image_presented.emit()
         if released:

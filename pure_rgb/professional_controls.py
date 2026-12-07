@@ -290,6 +290,11 @@ def native_config(config, document):
     return config
 
 
+def auto_sharpen_enabled(recipe):
+    values = recipe.get("native_controls", {}).get("values", {})
+    return bool(values.get("lab.sharpen_auto_masking") and values.get("lab.sharpen", 0.25) > 0)
+
+
 def native_print_ev(recipe):
     return recipe.get("native_controls", {}).get("values", {}).get(PRINT_EXPOSURE_EV, 0.0)
 

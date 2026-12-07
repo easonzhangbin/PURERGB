@@ -303,3 +303,28 @@ def test_return_to_previous_exact_view_uses_tile_and_rejects_late_request(detail
     canvas.clear_detail()
     canvas._request_detail()
     assert len(requests) == 4
+
+
+def test_fit_round_trip_restores_tile_only_for_same_base(detail_canvas):
+    canvas = detail_canvas
+    requests = QSignalSpy(canvas.detail_requested)
+    reused = QSignalSpy(canvas.detail_reused)
+    canvas.actual()
+    canvas._request_detail()
+    req = requests[0][0]
+    tile = tile_for(req, "#775511")
+    assert canvas.set_detail_images(tile, None, req["roi"], 1, req["request_id"])
+
+    canvas.fit()
+    assert canvas._detail_current is None
+    canvas.actual()
+    canvas._request_detail()
+    assert len(requests) == 1 and len(reused) == 1
+    assert canvas._detail_current.cacheKey() == tile.cacheKey()
+
+    canvas.fit()
+    base = image(1333, 889, "#808080")
+    canvas.set_images(base, base, "next edit")
+    canvas.actual()
+    canvas._request_detail()
+    assert len(requests) == 2 and canvas._detail_current is None

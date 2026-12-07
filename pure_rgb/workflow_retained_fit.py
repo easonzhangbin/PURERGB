@@ -10,7 +10,7 @@ import stat
 import tempfile
 
 from . import VENDOR_ROOT
-from .preview_fit_transport import FIT_TRANSPORT
+from .preview_fit_transport import FIT_TRANSPORT, fit_record_matches_size
 from .release import APP_VERSION
 
 
@@ -171,7 +171,7 @@ class RetainedFitStore:
     def variant(key, tone_edit):
         return _digest([key, "tone" if tone_edit else "normal"]) if key else None
 
-    def latest(self, key, *, review=False):
+    def latest(self, key, *, review=False, require_review_evidence=False):
         keys = [self.variant(key, False)]
         if not review:
             keys.append(self.variant(key, True))
@@ -184,7 +184,7 @@ class RetainedFitStore:
                     pass
         for _, variant in sorted(candidates, reverse=True):
             frame = self.load(variant)
-            if frame:
+            if frame and (not require_review_evidence or frame["context"].get("review_zonal_highlights")):
                 return frame
         return None
 
@@ -225,6 +225,20 @@ class RetainedFitStore:
             metadata = {field: context[field] for field in (
                 "output_size", "preview_quality", "reference_label", "reference_deferred", "native_print", "review_zonal_highlights",
             ) if field in context}
+            # A full Native anchor with the regular 1400-edge sample grid and
+            # the source-derived matte already satisfies a measurement review.
+            # Proxy grids and older polygon-only diagnostics still need a worker.
+            recipe = context.get("recipe") or {}
+            if (context.get("engine") == "native" and not quality
+                    and recipe.get("measurement_method") in ("zonal", "smart_zonal")
+                    and lease.sample_step == (max(context["output_size"]) + 1399) // 1400
+                    and isinstance(metering, dict) and metering.get("zones")
+                    and isinstance(metering.get("report"), dict)):
+                from .metered_highlight_policy import highlight_evidence_fields
+
+                size = [(side + lease.sample_step - 1) // lease.sample_step for side in context["output_size"]]
+                if highlight_evidence_fields(metering) and fit_record_matches_size(current, *size):
+                    metadata["review_zonal_highlights"] = True
             sidecar = None
             if metering is not None:
                 data = json.dumps(metering, allow_nan=False, separators=(",", ":")).encode()

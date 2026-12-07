@@ -182,6 +182,64 @@ def confirmed_crop_preview(window):
     return image.copy(x, y, x1 - x, y1 - y)
 
 
+def show_straighten_feedback(window, recipe):
+    """Move the displayed image immediately while the selected renderer prepares RGB16."""
+    import numpy as np
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QImage, QPainter
+
+    from .repair_geometry import frame_descriptor, _transform
+    from .workflow_ui_model import straighten_values, with_straighten
+
+    canvas, photo = window.canvas, window.current_photo()
+    shown = window.shown_context or {}
+    image = canvas.current
+    if (image is None or not canvas.fit_mode or canvas.split or window.compare.isChecked()
+            or (canvas.photo_lens and canvas.photo_lens.active)
+            or window.canvas_stack.currentWidget() is not canvas
+            or not photo or shown.get("photo") != photo["id"] or shown.get("engine") != photo["engine"]
+            or not shown.get("recipe") or shown.get("repair_plan_sha256") or window.project.repair_context()
+            or getattr(window, "shown_display", None) != (window.display_revision, window.proof_space)):
+        return False
+    old = shown["recipe"]
+    previous_settings = recipe
+    for engine in RESULT_MODES:
+        previous_settings = with_straighten(previous_settings, engine, straighten_values(old, engine))
+    if previous_settings != old:
+        return False
+    mode = RESULT_MODES[photo["engine"]]
+    manifest = dict(source_shape=photo["source_shape"], roi=photo["analysis_roi"])
+    try:
+        source = frame_descriptor(old, manifest, mode)
+        target = frame_descriptor(recipe, manifest, mode)
+    except ValueError:
+        return False
+    if source["output_size"] != shown.get("output_size") or source == target:
+        return False
+    source_matrix, (sw, sh) = _transform(source)
+    target_matrix, (tw, th) = _transform(target)
+    scale = min(image.width() / sw, image.height() / sh, 1024 / max(tw, th))
+    w, h = max(1, round(scale * tw)), max(1, round(scale * th))
+    # The same source-to-output transforms as the renderer, scaled into each
+    # display raster. Qt maps edges, while the renderer maps pixel centres.
+    def to_raster(w, h, full_w, full_h):
+        sx, sy = w / full_w, h / full_h
+        return np.array([[sx, 0., sx * .5], [0., sy, sy * .5], [0., 0., 1.]])
+
+    mapping = (to_raster(w, h, tw, th) @ target_matrix
+               @ np.linalg.inv(to_raster(image.width(), image.height(), sw, sh) @ source_matrix))
+    result = QImage(w, h, QImage.Format.Format_RGB32)
+    result.fill(Qt.GlobalColor.black)
+    result.setColorSpace(image.colorSpace())
+    a, b = mapping[:2]
+    with QPainter(result) as painter:
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setWorldTransform(QTransform(a[0], b[0], a[1], b[1], a[2], b[2]))
+        painter.drawImage(0, 0, image)
+    canvas.set_interactive_image(result, "拉直 · 快速预览")
+    return True
+
+
 def _sample_crop_grid(pixels, source, target, step):
     """Map the existing locator grid into exact final-output coordinates."""
     import cv2

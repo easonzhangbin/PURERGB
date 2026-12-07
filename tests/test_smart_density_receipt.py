@@ -133,3 +133,49 @@ def test_no_ambiguous_smart_recipes(field, value):
     data[field] = value
     with pytest.raises(ValueError):
         checked_method(data)
+
+
+def test_only_identical_certified_metering_inputs_share_diagnostics(monkeypatch):
+    from pure_rgb import smart_metering_report
+    from pure_rgb.immutable_source_v44 import ImmutableSourceCertificate
+
+    source, roi = example()
+    cert = ImmutableSourceCertificate.create(source)
+    calls = []
+    original = smart_metering_report.make_receipt
+
+    def counted(*args, **kwargs):
+        calls.append(tuple(args[1]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(smart_metering_report, "make_receipt", counted)
+    cfg = DEFAULT_WORKSPACE_CONFIG
+    data = recipe(metering_document())
+    try:
+        config, window = smart_render_config(cert.source, cfg, roi, data)
+        baseline = smart_metering_receipt(cert.source, roi, data, window, config=config)
+        expected = deepcopy(baseline)
+        baseline["highlight_evidence"].clear()
+        for ev in (0.2, -0.3):
+            got = smart_metering_receipt(cert.source, roi, dict(data, exposure_ev=ev), window, config=config)
+            assert got == expected
+            got["metering_window"].clear()
+        assert len(calls) == 1
+
+        changed = replace(config, process=replace(config.process, white_point_offset=0.03))
+        smart_metering_receipt(cert.source, roi, data, window, config=changed)
+        assert len(calls) == 2
+        roi2 = (roi[0] + 5, *roi[1:])
+        config2, window2 = smart_render_config(cert.source, cfg, roi2, data)
+        smart_metering_receipt(cert.source, roi2, data, window2, config=config2)
+        assert len(calls) == 3
+        excluded = recipe(metering_document(excluded_rois=[[48, 30, 80, 90]]))
+        config3, window3 = smart_render_config(cert.source, cfg, roi2, excluded)
+        smart_metering_receipt(cert.source, roi2, excluded, window3, config=config3)
+        assert len(calls) == 4
+        for _ in range(2):
+            smart_metering_receipt(source, roi2, excluded, window3, config=config3)
+        assert len(calls) == 6
+    finally:
+        cert.close()
+    assert cert.smart_diagnostic is None

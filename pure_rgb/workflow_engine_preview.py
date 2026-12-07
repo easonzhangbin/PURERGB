@@ -30,8 +30,12 @@ def receive_engine_preview(window, event, context):
                 and binding["display_revision"] == window.display_revision
                 and proof == window.proof_space and window.canvas.fit_mode and window._can_show_tone_frame()
                 and not window.compare.isChecked()):
-            window.canvas.set_interactive_image(image, ENGINES[context["engine"]] + " · 快速预览")
-        window.request_preview()
+            label = (event.get("preview_quality") or {}).get("label", "快速预览")
+            window.canvas.set_interactive_image(image, ENGINES[context["engine"]] + " · " + label)
+        if context.get("refine_tone"):
+            window.request_preview(tone_edit=True)
+        else:
+            window.request_preview()
 
     if token != window.token or not window._preview_recipe_matches(binding):
         discard(event)

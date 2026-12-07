@@ -166,6 +166,16 @@ def discard_undelivered_fit(directory, token):
             temporary.unlink(missing_ok=True)
 
 
+def fit_record_matches_size(record, width, height):
+    """Inspect only the header of a published fit packet, before cache admission."""
+    with Path(record["path"]).open("rb") as stream:
+        header = stream.read(_HEADER.size)
+    if len(header) != _HEADER.size:
+        return False
+    marker, packet_width, packet_height, _ = _HEADER.unpack(header)
+    return marker == _MAGIC and packet_width == width and packet_height == height
+
+
 def read_fit_record(record):
     path = Path(record["path"])
     with path.open("rb") as stream:

@@ -42,6 +42,7 @@ from . import WORKSPACE_ROOT
 from .workflow_progress import WorkflowProgressBar
 from .branding import pureneg_powered_label, pureneg_wordmark_label
 from .native import sha256
+from .raw_import import file_identity
 from .preview_ui import Canvas, Work, display_image
 from .tasks import Tasks
 from .workflow_border_beam import attach_theme_beam
@@ -223,10 +224,13 @@ class RepairCanvas(Canvas):
         self._split_drag = False
         self.reference_name = "原图"
 
-    def set_mask(self, alpha):
-        """Store the repair mask and build the tinted overlay image."""
+    def set_mask(self, alpha, *, tinted=None):
+        """Install verified binary coverage and its optional same-color overlay."""
         self._mask_alpha = alpha
-        self._rebuild_mask()
+        if tinted is not None and tinted[0] == self.mask_color:
+            self.mask = tinted[1]
+        else:
+            self._rebuild_mask()
         self.update()
 
     def set_mask_color(self, color):
@@ -821,6 +825,7 @@ class RepairDialog(QDialog):
         self._preview_error = False
         self._closing = False
         self._displayed_strokes = []
+        self._visible_review = self._previous_review = None
         self.draft_path = self.path.parent / "draft-edits.json"
         if self.draft_path.exists() and self.receipt["state"] in ("ready", "previewed"):
             draft = json.loads(self.draft_path.read_text())
@@ -1238,13 +1243,27 @@ class RepairDialog(QDialog):
         if 0 <= self.region_index < self.regions.count() - 1:
             self.focus_region(self.region_index + 1)
 
+    def _review_binding(self):
+        from .repair_replay import _backend_files
+
+        try:
+            source, backend = self.receipt["source"], self.receipt["backend"]
+            return (source["sha256"], file_identity(source["path"]),
+                    file_identity(self.receipt["review_path"]), _backend_files(Path(backend["root"])),
+                    self.parent().display_icc)
+        except (OSError, KeyError, TypeError):
+            return None
+
     def load_images(self):
         self.loading = True
         self.refresh_actions()
         record = self.receipt["preview"]
         source = self.receipt["source"]
         display = self.parent().display_icc
-        cached_original = getattr(self, "original", None)
+        binding = self._review_binding()
+        previous = self._visible_review
+        cached_original = self.original if previous and binding and previous["binding"] == binding else None
+        edits = deepcopy(self.receipt["edits"])
 
         def read():
             clean, original = (
@@ -1255,7 +1274,7 @@ class RepairDialog(QDialog):
                 raise ValueError("审核蒙版发生变化")
             mask = tifffile.imread(record["mask_path"]).squeeze()
             alpha = np.where(mask > 0, 255, 0).astype(np.uint8)
-            return clean, original, alpha
+            return original, dict(clean=clean, alpha=alpha, binding=binding, edits=edits, record=record)
 
         job = Work(0, read)
         job.signals.done.connect(self.images_ready)
@@ -1263,15 +1282,39 @@ class RepairDialog(QDialog):
         self.pool.start(job)
 
     def images_ready(self, token, result):
-        self.clean, self.original = result[0], result[1]
-        self.canvas.set_mask(result[2])
+        if self._closing:
+            return
+        self.original, frame = result
+        if frame["binding"] != self._review_binding():
+            self.load_failed("审核来源或显示配置在读取期间改变，请重新载入")
+            return
+        self._present_review(frame)
+
+    def _present_review(self, frame):
+        previous = self._visible_review
+        # Keep at most one prior verified frame. The active image and its mask
+        # already belong to the canvas. Huge scans use the normal worker path.
+        self._previous_review = None
+        if previous and previous["binding"] and previous["binding"] == frame["binding"]:
+            size = previous["clean"].sizeInBytes() + previous["alpha"].nbytes
+            budget = 512 * 1024**2
+            if size <= budget:
+                mask = self.canvas.mask
+                if mask is not None and size + mask.sizeInBytes() <= budget:
+                    previous["tinted"] = (QColor(self.canvas.mask_color), mask)
+                self._previous_review = previous
+        self._visible_review = frame
+        self.clean = frame["clean"]
+        self.canvas.set_mask(frame["alpha"], tinted=frame.pop("tinted", None))
         self.loading = False
         self._preview_loading = False
-        self._displayed_strokes = self.receipt["edits"]["strokes"]
+        self._displayed_strokes = frame["edits"]["strokes"]
+        self.dirty = self.edits != frame["edits"]
+        self._sync_draft()
         self._refresh_live_strokes()
         self.change_view()
         self.refresh_actions()
-        meta = self.receipt["preview"]
+        meta = frame["record"]
         review = self.receipt["review"]
         stats = review.get("stats", {})
         capabilities = (
@@ -1515,8 +1558,15 @@ class RepairDialog(QDialog):
             self.mark_dirty()
 
     def mark_dirty(self):
-        self.dirty = self.edits != self.receipt["edits"] or self.tasks.busy
+        previous = self._previous_review
         self._preview_error = False
+        if (previous and self.edits == previous["edits"] and not self.loading and not self.tasks.busy
+                and previous["binding"] == self._review_binding()):
+            self.preview_timer.stop()
+            self._present_review(previous)
+            return
+        shown_edits = self._visible_review["edits"] if self._visible_review else self.receipt["edits"]
+        self.dirty = self.edits != shown_edits or self.tasks.busy or self._preview_loading
         self._sync_draft()
         self._refresh_live_strokes()
         if self.dirty:
@@ -1527,7 +1577,9 @@ class RepairDialog(QDialog):
         self.refresh_actions()
 
     def _sync_draft(self):
-        if self.dirty:
+        # Recalling a view does not rewrite the backend receipt. Persist the
+        # displayed choices for reopening; confirm always submits them explicitly.
+        if self.dirty or self.edits != self.receipt["edits"]:
             write_json(
                 self.draft_path, {"revision": self.receipt["revision"], "edits": self.edits}
             )
@@ -1623,6 +1675,7 @@ class RepairDialog(QDialog):
         self.draft_path.unlink(missing_ok=True)
         self.dirty = False
         if self.receipt["state"] == "confirmed":
+            self._previous_review = self._visible_review = None
             self.setWindowTitle("PURE RGB · 已确认除尘结果")
             self.accept()
             return
@@ -1632,7 +1685,8 @@ class RepairDialog(QDialog):
         if self._closing:
             return
         if request.get("action") == "repair_preview":
-            self.dirty = self.edits != self.receipt["edits"]
+            shown = self._visible_review["edits"] if self._visible_review else self.receipt["edits"]
+            self.dirty = self.edits != shown
             self._preview_error = self.dirty
             self._sync_draft()
             self.status.setText("预览更新失败：" + message)
@@ -1655,6 +1709,7 @@ class RepairDialog(QDialog):
         self.preview_timer.stop()
         self.tasks.shutdown()
         self.pool.waitForDone()
+        self._previous_review = self._visible_review = None
         return True
 
     def reject(self):

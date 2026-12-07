@@ -129,3 +129,25 @@ def test_changed_native_recipe_requests_a_fresh_preview(engine_return):
     assert requests and requests[-1]["draft_recipe"]["exposure_ev"] == -0.5
     assert not requests[-1]["full_resolution"]
     assert (window.shown_context or {}).get("retained_fit") != variant
+
+
+def test_undo_restores_exact_edit_without_new_render_and_redo_renders_uncached_value(engine_return):
+    window, requests, variant = engine_return
+    window.engine_choice.setCurrentIndex(window.engine_choice.findData("native"))
+    wait_until(lambda: (window.shown_context or {}).get("retained_fit") == variant)
+    original = window.canvas.current.copy()
+    changed = {**window.project.recipe(), "exposure_ev": -0.5}
+    window.project.set_recipe(changed, label="测试曝光")
+    window.schedule_preview()
+    wait_until(lambda: bool(requests))
+    assert requests[-1]["draft_recipe"]["exposure_ev"] == -0.5
+
+    requests.clear()
+    window.undo_edit()
+    wait_until(lambda: window.shown_context["generation"] == window.token)
+    assert window.shown_context["retained_fit"] == variant and window.canvas.current == original
+    assert not window.preview_timer.isActive() and not requests
+
+    window.redo_edit()
+    wait_until(lambda: bool(requests))
+    assert requests[-1]["draft_recipe"]["exposure_ev"] == -0.5

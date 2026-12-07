@@ -260,10 +260,11 @@ class Canvas(QWidget):
         if not self.fit_mode or (self.photo_lens and self.photo_lens.active):
             self._schedule_detail()
 
-    def clear_detail(self):
-        """Discard an old recipe's overlay and make late completions harmless."""
+    def clear_detail(self, *, keep_history=False):
+        """Drop the overlay and pending requests; only a view change can keep tiles."""
         self.detail_timer.stop()
-        self._detail_history.clear()
+        if not keep_history:
+            self._detail_history.clear()
         self._detail_serial += 1
         self._detail_pending = None
         self._detail_full_requested = False
@@ -476,7 +477,7 @@ class Canvas(QWidget):
         return min((self.width() - 32) / image.width(), (self.height() - 60) / image.height())
 
     def fit(self):
-        self.clear_detail()
+        self.clear_detail(keep_history=True)
         self.fit_mode = True
         if self.current:
             self.zoom = self._fit_scale(self.current)

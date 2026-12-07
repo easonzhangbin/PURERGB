@@ -167,9 +167,33 @@ def smart_render_config(source, config, roi, recipe):
 
 
 def smart_metering_receipt(source, roi, recipe, window, *, config=None):
-    from .smart_metering_report import make_receipt
+    import json
+    from dataclasses import asdict
+    from .immutable_source_v44 import certificate_for
+    from .smart_metering_report import _digest, make_receipt
 
-    return make_receipt(source, roi, recipe, window, config=config)
+    certificate = certificate_for(source)
+    if certificate is None:
+        return make_receipt(source, roi, recipe, window, config=config)
+    # Zone readings, candidate trials and highlight evidence read the measured
+    # window and process configuration. Printing and positive edits follow them.
+    key = (tuple(roi), config.process if config is not None else None,
+           _digest([recipe["smart_metering"], asdict(window)]))
+    cached = certificate.smart_diagnostic
+    if cached is not None and cached[0] == key:
+        from .diagnostics import event
+
+        event("smart_density_diagnostics_reused", roi=roi)
+        return deepcopy(cached[1])
+    result = make_receipt(source, roi, recipe, window, config=config)
+    certificate.validate(source)
+    advisory = result.get("automatic_avoidance") or {}
+    if advisory.get("fallback") or advisory.get("candidate_trial_error"):
+        return result
+    size = len(json.dumps(result, allow_nan=False, separators=(",", ":")).encode())
+    if size <= 4 * 1024**2:
+        certificate.smart_diagnostic = (key, deepcopy(result), size)
+    return result
 
 
 def validate_saved_smart_measurement(manifest):

@@ -9,6 +9,7 @@ from negpy.services.rendering.engine import DarkroomEngine
 
 from .diagnostics import event, span
 from .measurement_method import smart_support_requested, uses_native_endpoints
+from .professional_controls import auto_sharpen_enabled
 
 
 _METER_PROXY_MAX_EDGE = 768
@@ -589,6 +590,28 @@ def _nikon_sample(owner, recipe, session, config, cached, phase, step):
 
 def try_original_density_screen(owner, request, recipe, mode, *, capture_only=False, base_only=False):
     """Sample before encoding and CMS. Other output contracts keep the full renderer."""
+    controls = recipe.get("native_controls", {})
+    values = controls.get("values", {})
+    if (mode == "native" and request.get("interactive_edge") and request.get("tone_edit")
+            and not any(request.get(k) for k in ("full_resolution", "viewport", "crop_locator"))
+            and auto_sharpen_enabled(recipe)):
+        # The automatic grain mask needs the original pixel grid. Only a
+        # transient frame may omit sharpening while the user judges print tone.
+        proxy_recipe = {**recipe, "native_controls": {**controls, "values": {**values, "lab.sharpen": 0.0}}}
+        tone_request = {k: v for k, v in request.items() if k != "engine_proxy"}
+        frame = _original_density_screen(owner, tone_request, proxy_recipe, mode,
+                                         capture_only=capture_only, base_only=base_only)
+        if frame is None or base_only:
+            return frame
+        if not (owner.preview_quality or {}).get("interactive_frame"):
+            return None
+        owner.preview_quality.update(approximate=True, auto_sharpen_deferred=True,
+                                     label="快速预览 · 自动锐化待更新")
+        return frame
+    return _original_density_screen(owner, request, recipe, mode, capture_only=capture_only, base_only=base_only)
+
+
+def _original_density_screen(owner, request, recipe, mode, *, capture_only, base_only):
     nikon = mode == "cool-shared-rgb" and bool(recipe.get("nikon_research_controls"))
     flex = mode == "flex-endpoint" and not any(
         recipe.get(key) for key in ("flex_research_controls", "flex_profile", "experimental_film_controls")

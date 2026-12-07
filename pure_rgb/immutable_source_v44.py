@@ -58,6 +58,7 @@ class ImmutableSourceCertificate:
         instance.closed = False
         instance.grids, instance.restored = OrderedDict(), OrderedDict()
         instance.automatic, instance.bundles = OrderedDict(), OrderedDict()
+        instance.smart_diagnostic = None
         instance.grid_hits = instance.grid_misses = instance.restore_hits = instance.restore_misses = 0
         instance.automatic_hits = instance.automatic_misses = 0
         instance.leaves = OrderedDict()
@@ -97,6 +98,7 @@ class ImmutableSourceCertificate:
             self.restored.clear()
             self.automatic.clear()
             self.bundles.clear()
+            self.smart_diagnostic = None
             if self._leaf_pool is not None:
                 self._leaf_pool.shutdown(wait=True, cancel_futures=True)
                 self._leaf_pool = None
@@ -134,7 +136,8 @@ class ImmutableSourceCertificate:
         return sum(grid.nbytes for grid in self.grids.values()) + sum(
             len(item[1]) if item[1] is not None else 0 for item in self.restored.values()) + sum(
             len(text.encode()) for text in self.automatic.values()) + sum(
-            len(bundle.canonical_json.encode()) for bundle in self.bundles.values()) + len(self.leaves) * 256
+            len(bundle.canonical_json.encode()) for bundle in self.bundles.values()) + len(self.leaves) * 256 + (
+                self.smart_diagnostic[2] if self.smart_diagnostic else 0)
 
     def leaf_statistics(self, box, support, factory, *, policy):
         self.validate()

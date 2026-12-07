@@ -111,6 +111,8 @@ def render_interactive_post(owner, request, recipe, mode):
     )
     if dragging:
         owner.preview_quality["interactive_frame"] = True
+        if quality.get("auto_sharpen_deferred"):
+            owner.preview_quality.update(auto_sharpen_deferred=True, label=quality["label"])
     if owner.density_preview.last_receipt is not None:
         receipt = deepcopy(owner.density_preview.last_receipt)
         receipt.update(color_grid_route=receipt["route"], route="full-support-screen-post-interactive", approximate=True)

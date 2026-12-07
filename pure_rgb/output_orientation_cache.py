@@ -214,6 +214,32 @@ def _saved_frame(owner, mode, *, protect_completed=False):
     return pixels, bytes(icc)
 
 
+def saved_exposure_preview(owner, recipe, mode):
+    """Use an unretouched Native output when only final positive EV changed."""
+    from .draft_preview import _saved_color_valid
+    from .gpu_positive_preview import preview_output_codes
+
+    old_ev = owner.recipe["exposure_ev"]
+    if (mode != "native" or not recipe["exposure_ev"] or old_ev
+            or owner.recipe.get("output_controls", {}).get(mode)
+            or owner.recipe.get("post_controls", {}).get(mode)
+            or recipe.get("output_orientation") != owner.recipe.get("output_orientation")
+            or _color_recipe({**recipe, "exposure_ev": old_ev}, mode) != _color_recipe(owner.recipe, mode)
+            or not _saved_color_valid(owner.manifest, mode)):
+        return None
+    if getattr(owner, "spatial_snapshot", None) != owner.manifest.get("native_spatial_snapshot"):
+        raise ValueError("冻结的分区空间快照发生变化")
+    # The saved RGB16 TIFF already includes the same crop, upstream grading,
+    # and final orientation. Positive EV is pointwise on this exact grid;
+    # repair is applied by the caller after the exposure has changed.
+    saved, icc = _saved_frame(owner, mode)
+    owner.sample_step = max(1, math.ceil(max(saved.shape[:2]) / 1400))
+    reference = np.ascontiguousarray(saved[::owner.sample_step, ::owner.sample_step])
+    current, _ = preview_output_codes(reference, None, recipe["exposure_ev"])
+    owner.native_print = deepcopy(owner.manifest.get("native_print"))
+    return current, reference, icc
+
+
 def cached_preview(owner, recipe, mode, full_resolution):
     """Return orientation-only (current, reference, ICC), or None to process.
 

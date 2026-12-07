@@ -50,7 +50,7 @@ from .workspace import (
 from .flatfield import attach_calibration, use_render_gain_provider
 from .diagnostics import setup, event, failure, span, MemorySampler
 from .positive_post import post_codes
-from .output_orientation_cache import cached_preview, remember_completed
+from .output_orientation_cache import cached_preview, remember_completed, saved_exposure_preview
 from .output_orientation import (
     checked_document as checked_output_orientation,
     orient_codes,
@@ -613,6 +613,11 @@ class Session:
         cached = cached_preview(self, recipe, mode, full_resolution)
         if cached is not None:
             return cached
+        if not full_resolution:
+            exposed = saved_exposure_preview(self, recipe, mode)
+            if exposed is not None:
+                event("preview_saved_positive_exposure", mode=mode, sample_step=self.sample_step)
+                return exposed
         # Geometry, neighbourhood effects and position-dependent finishing
         # must see the saved output canvas before display subsampling.
         # Reference sampling and source-processing resolution are separate.
@@ -1017,7 +1022,7 @@ def _write_preview_records(directory, token, pixels, reference, icc, *, current_
     """Write both protocol paths, reusing the encoding for identical images."""
     records = []
     paths = []
-    same_image = pixels is reference or (
+    same_image = current_only or pixels is reference or (
         pixels.nbytes <= 16 * 1024**2
         and pixels.shape == reference.shape
         and pixels.dtype == reference.dtype
@@ -1198,7 +1203,10 @@ def main():
                     raise ValueError("拖动预览未生成可交接的 RGB16 像素")
                 records = _write_preview_records(
                     request["directory"], request["token"], pixels, reference, icc,
-                    current_only=request.get("viewport") is not None and reference_deferred,
+                    # The crop editor consumes the current positive only. Its
+                    # positioning image is never used as the A/B reference.
+                    current_only=bool(request.get("crop_source_grid")
+                                      or (request.get("viewport") is not None and reference_deferred)),
                 )
             if crop_source is not None and can_transport_fit(
                 request, crop_source, crop_source, icc, repair_ready=True,

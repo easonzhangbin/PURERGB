@@ -236,3 +236,40 @@ def test_only_worker_verified_offline_capture_can_publish_a_retained_fit(generat
     finally:
         preview.close()
         live.close()
+
+
+@pytest.mark.parametrize("step,quality,matte,width,eligible", [
+    (2, {}, True, 701, True),
+    (1, {}, True, 701, False),
+    (2, {}, True, 700, False),
+    (2, {"approximate": True}, True, 701, False),
+    (2, {}, False, 701, False),
+])
+def test_edit_fit_is_reviewable_only_with_exact_grid_and_source_matte(tmp_path, step, quality, matte, width, eligible):
+    from pure_rgb.metered_highlights import encode_matte
+
+    disk = RetainedFitStore(tmp_path / "fit")
+    live = PreviewSnapshotStore(tmp_path / "live")
+    pixels = np.full((8, width, 3), 100, dtype=np.uint16)
+    records = write_fit_records(tmp_path, 3, pixels, pixels, named_reference_profile("srgb"))
+    context = dict(engine="native", recipe={"measurement_method": "smart_zonal"},
+                   preview_quality=quality, output_size=[1401, 15])
+    roi = [0, 0, 16, 16]
+    evidence = {"regions": [], "roi": roi, "sample_step": 1}
+    if matte:
+        evidence["matte"] = encode_matte(np.zeros((16, 16), dtype=np.uint8), roi, 1)
+    receipt = {"roi": roi, "highlight_evidence": evidence, "zones": [{"source_xyxy": roi}],
+               "report": {"application_action": "suggest", "candidate_exclusions": []}}
+    lease = live.prepare(*records, context, step, worker_directory=tmp_path)
+    try:
+        key = disk.variant("same-photo-and-recipe", True)
+        disk.save(key, lease, receipt)
+        frame = disk.latest("same-photo-and-recipe", require_review_evidence=True)
+        assert bool(frame) == eligible
+        if eligible:
+            assert frame["records"][0]["sha256"] == records[0]["sha256"]
+            assert disk.metering(key, frame["metering"]) == receipt
+        assert disk.latest("changed-recipe", require_review_evidence=True) is None
+    finally:
+        lease.release()
+        live.close()
