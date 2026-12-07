@@ -268,12 +268,14 @@ def _nikon_research_export(
     return result
 
 
-def render(request, *, emit_callback=None, prepared_source=None):
+def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft=None):
     emit_event = emit_callback or emit
     recipe = checked_recipe(request["recipe"])
     if prepared_source is not None and recipe.get("flatfield"):
         raise ValueError("Prepared full-grid fallback requires a separate flat-field receipt")
     only_mode = request.get("only_mode")
+    if not (request.get("transient_preview") is True and only_mode == "native" and recipe.get("flatfield")):
+        flatfield_draft = None
     if only_mode is not None and only_mode not in MODES:
         raise ValueError("未知草稿预览呈现模式")
     if recipe.get("source_mode") == "bw-single-v1":
@@ -656,7 +658,8 @@ def render(request, *, emit_callback=None, prepared_source=None):
                 if smart and area and area["version"] == 1:
                     from .metered_highlights import upgraded_area
 
-                    measured = smart_metering_receipt(source, roi, recipe, actual_window, config=adjusted)
+                    measured = smart_metering_receipt(source, roi, recipe, actual_window, config=adjusted,
+                                                     flatfield_draft=flatfield_draft)
                     area = upgraded_area(area, measured["highlight_evidence"])
                     if only_mode == "native":
                         report["smart_density_processing"] = measured
@@ -728,7 +731,7 @@ def render(request, *, emit_callback=None, prepared_source=None):
         if smart and "smart_density_processing" not in report:
             with span("smart_density_diagnostics", roi=roi):
                 report["smart_density_processing"] = smart_metering_receipt(
-                    source, roi, recipe, receipt_window, config=receipt_config)
+                    source, roi, recipe, receipt_window, config=receipt_config, flatfield_draft=flatfield_draft)
         if native_endpoints and not any((
             float_controls, highlight_controls, spatial_controls, recipe.get("density_metering"),
         )):

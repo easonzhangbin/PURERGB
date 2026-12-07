@@ -179,3 +179,52 @@ def test_only_identical_certified_metering_inputs_share_diagnostics(monkeypatch)
     finally:
         cert.close()
     assert cert.smart_diagnostic is None
+
+
+def test_flatfield_draft_binds_corrected_bytes_and_measurement_inputs(monkeypatch):
+    from pure_rgb import smart_metering_report
+    from pure_rgb.measurement_method import FlatfieldDraftDiagnostics
+
+    source, roi = example()
+    data = dict(recipe(metering_document()), flatfield="gain-A", flatfield_strength=0.8,
+                raw=["capture-R", "capture-G", "capture-B"])
+    cfg, window = smart_render_config(source, DEFAULT_WORKSPACE_CONFIG, roi, data)
+    holder = FlatfieldDraftDiagnostics("manifest-with-authenticated-raw-and-gain")
+    original = smart_metering_report.make_receipt
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(tuple(args[1]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(smart_metering_report, "make_receipt", counted)
+
+    def measure(pixels=source, recipe=data, bounds=roi, config=cfg, window=window, session=holder):
+        return smart_metering_receipt(pixels, bounds, recipe, window, config=config, flatfield_draft=session)
+
+    expected = measure()
+    returned = measure(source.copy(), {**data, "exposure_ev": 0.2})
+    assert returned == expected and len(calls) == 1
+    returned["highlight_evidence"].clear()
+    assert measure() == expected and len(calls) == 1
+
+    cases = [
+        {"recipe": {**data, "flatfield_strength": 0.81}},
+        {"recipe": {**data, "raw": ["other-R", *data["raw"][1:]]}},
+        {"bounds": (roi[0] + 1, *roi[1:])},
+        {"config": replace(cfg, process=replace(cfg.process, white_point_offset=0.03))},
+        {"recipe": {**data, **recipe(metering_document(excluded_rois=[[40, 25, 80, 40]]))}},
+        {"session": FlatfieldDraftDiagnostics("replacement-manifest")},
+    ]
+    changed_pixel = source.copy()
+    changed_pixel[1, 1, 1] = 0.123
+    cases.append({"pixels": changed_pixel})
+    for change in cases:
+        measure()
+        before = len(calls)
+        measure(**change)
+        assert len(calls) == before + 1
+    before = len(calls)
+    for _ in range(2):
+        measure(session=None)
+    assert len(calls) == before + 2

@@ -1,7 +1,7 @@
 """Select the density estimator and bind its result to the rendering process."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from .metering_regions import normalized_metering_edges
 from .native_metering_controls import process_controls_active
 
@@ -166,33 +166,54 @@ def smart_render_config(source, config, roi, recipe):
     return config, window
 
 
-def smart_metering_receipt(source, roi, recipe, window, *, config=None):
+@dataclass
+class FlatfieldDraftDiagnostics:
+    """One bounded report in the lifetime of an authenticated draft, never its image."""
+    manifest_sha256: str
+    smart_diagnostic: tuple | None = None
+
+
+def smart_metering_receipt(source, roi, recipe, window, *, config=None, flatfield_draft=None):
+    import hashlib
     import json
     from dataclasses import asdict
+    import numpy as np
     from .immutable_source_v44 import certificate_for
     from .smart_metering_report import _digest, make_receipt
 
     certificate = certificate_for(source)
-    if certificate is None:
+    holder = certificate
+    binding = None
+    if (flatfield_draft is not None and recipe.get("flatfield") and isinstance(source, np.ndarray)
+            and source.dtype == np.float32 and source.ndim == 3 and source.shape[2] == 3
+            and source.size and source.flags.c_contiguous):
+        # Full-grid fallback yields a newly decoded/corrected array on each edit.
+        # Bind the actual bytes, not the ndarray's identity, path or a sparse sample.
+        from .workspace import source_recipe_identity
+        holder = flatfield_draft
+        binding = (flatfield_draft.manifest_sha256, _digest(source_recipe_identity(recipe)),
+                   source.shape, source.dtype.str, hashlib.sha256(memoryview(source).cast("B")).hexdigest())
+    if holder is None:
         return make_receipt(source, roi, recipe, window, config=config)
     # Zone readings, candidate trials and highlight evidence read the measured
     # window and process configuration. Printing and positive edits follow them.
-    key = (tuple(roi), config.process if config is not None else None,
+    key = (binding, tuple(roi), config.process if config is not None else None,
            _digest([recipe["smart_metering"], asdict(window)]))
-    cached = certificate.smart_diagnostic
+    cached = holder.smart_diagnostic
     if cached is not None and cached[0] == key:
         from .diagnostics import event
 
-        event("smart_density_diagnostics_reused", roi=roi)
+        event("smart_density_diagnostics_reused", roi=roi, corrected_source=binding is not None)
         return deepcopy(cached[1])
     result = make_receipt(source, roi, recipe, window, config=config)
-    certificate.validate(source)
+    if certificate is not None:
+        certificate.validate(source)
     advisory = result.get("automatic_avoidance") or {}
     if advisory.get("fallback") or advisory.get("candidate_trial_error"):
         return result
     size = len(json.dumps(result, allow_nan=False, separators=(",", ":")).encode())
     if size <= 4 * 1024**2:
-        certificate.smart_diagnostic = (key, deepcopy(result), size)
+        holder.smart_diagnostic = (key, deepcopy(result), size)
     return result
 
 

@@ -282,6 +282,7 @@ class DraftPreview:
         self.recipe = resolved_saved_recipe(self.manifest)
         self.spatial_snapshot = self.manifest.get("native_spatial_snapshot")
         self.saved_highlight_evidence = None
+        self.flatfield_diagnostics = None
         self.directory = Path(state_directory).resolve()
         self.anchor = None
         self.inactive_anchors = {}
@@ -922,6 +923,7 @@ class DraftPreview:
 
     def close(self):
         self._orientation_saved = None
+        self.flatfield_diagnostics = None
         if self.density_preview is not None:
             self.density_preview.close()
             self.density_preview = None
@@ -980,11 +982,15 @@ class DraftPreview:
                 from .decoded_cache import source_anchor
 
                 request["decode_anchor"] = deepcopy(source_anchor(self.manifest))
-            report = render(
-                request,
-                emit_callback=progress,
-                **({"prepared_source": prepared} if prepared is not None else {}),
-            )
+            options = {}
+            if prepared is not None:
+                options["prepared_source"] = prepared
+            elif mode == "native" and recipe.get("flatfield") and recipe.get("measurement_method") == "smart_zonal":
+                from .measurement_method import FlatfieldDraftDiagnostics
+                if self.flatfield_diagnostics is None:
+                    self.flatfield_diagnostics = FlatfieldDraftDiagnostics(self.digest)
+                options["flatfield_draft"] = self.flatfield_diagnostics
+            report = render(request, emit_callback=progress, **options)
             record = report["results"][mode]
             identity = _identity(record["path"])
             pixels, icc = verified_pixels(record)
