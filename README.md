@@ -6,9 +6,15 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.10 / Download](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.10) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.10.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.11 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.11.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
+
+## 0.2.11 · 高光预览、引擎切换与除尘 / Highlight previews, engine switching and dust repair
+
+在 NegPy 原生模式调整高光时，「适应」画面先跟随滑杆变化，松手后按当前预览尺寸计算自动锐化。同一组三色 RAW 上，松手到画面稳定从 **11.54 秒降到 0.51 秒**。放大到 **100%** 可按原像素检查布纹、颗粒和锐度。回到已看过的色彩引擎、裁切或密度测量框，软件也会核对设置并恢复已验证的画面。首次进入除尘审核的冷启动从 **28.74 秒降到 24.77 秒**；可复用同配方完整正像时为 **19.53 秒**。
+
+In NegPy Native, the Fit view follows the highlight slider, then applies automatic sharpening at preview size when you release it. On one RAW triplet, time from release to a settled Fit preview fell from **11.54 s to 0.51 s**. Zoom to **100%** to judge fabric texture, grain and sharpness at native resolution. Returning to a previous engine, crop or metering region can also restore its verified preview. Starting dust review from a cold render took **24.77 s**, down from **28.74 s**, or **19.53 s** with a verified full render of the same recipe. [中英文实测与修复说明 / Measurements and fixes](docs/releases/0.2.11.md)
 
 ## 0.2.10 · RAW 离线调色 / Grading with RAW files offline
 
@@ -139,14 +145,14 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ## 安装与启动
 
-**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.10/PURE-RGB-0.2.10-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.11/PURE-RGB-0.2.11-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 ### 从源码运行
 
-需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.10 正式版源码。
+需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.11 正式版源码。
 
 ```bash
-git clone --branch v0.2.10 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch v0.2.11 https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command
@@ -155,7 +161,7 @@ python3 bootstrap.py
 要在 Finder 里启动，可在本机完成上述安装后构建应用。该应用仍使用构建时的源码目录和虚拟环境。
 
 ```bash
-vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.10.app"
+vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.11.app"
 ```
 
 应用在启动后及持续运行期间每 24 小时查询 GitHub 正式发布通道。点击「查看更新」阅读说明并下载安装，也可以在 macOS 的 PURE RGB 菜单中主动检查。
