@@ -4915,6 +4915,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if not self.flush_advanced():
             self.status_message("请先修正左侧参数组合，再保存版本。")
             return
+        anchor_offer = None
+        if getattr(self, "repair_preparing", None) is not None:
+            from .repair_render_anchor import borrow_offer
+            self._dust_anchor_lease, anchor_offer = borrow_offer(self.live, self.project.workspace.root)
         try:
             self.stop_preview()
             job = self.project.enqueue()
@@ -4929,6 +4933,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 decode_anchor=self.project.decode_anchor(recipe=job["recipe"]),
                 repair_plan=self.project.repair_context(recipe=job["recipe"]),
             )
+            if anchor_offer:
+                request["repair_render_anchor"] = anchor_offer
             if import_stage is not None:
                 request["import_stage"] = import_stage
             self.tasks.start(request)
@@ -4939,7 +4945,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             )
             self.sync_controls()
         except Exception as error:
+            WorkflowWindow._release_dust_anchor(self)
             self.error(error)
+
+    def _release_dust_anchor(self):
+        lease = getattr(self, "_dust_anchor_lease", None)
+        if lease is not None:
+            lease.cleanup()
+            self._dust_anchor_lease = None
 
     def task_started(self):
         self.progress.setRange(0, 0)
@@ -4957,6 +4970,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             preparing.update_progress(event)
 
     def task_done(self, request, result):
+        WorkflowWindow._release_dust_anchor(self)
         self.progress.hide()
         action = request["action"]
         try:
@@ -5077,6 +5091,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.sync_controls()
 
     def task_failed(self, request, message, cancelled):
+        WorkflowWindow._release_dust_anchor(self)
         self.progress.hide()
         if request.get("auto_import"):
             self.project.workspace.set_state(request["id"], "cancelled" if cancelled else "failed", error=message)
@@ -5435,6 +5450,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 engine_proxy = False
             fit_edge = (self.native_fit_edge if tone_edit and not engine_proxy and not full and repair is None
                         and photo["engine"] == "native" and self.canvas.fit_mode else None)
+            screen_auto_sharpen = (
+                tone_edit and self.step == 3 and not full and interactive_edge is None and not engine_proxy
+                and photo["engine"] == "native" and repair is None and self.canvas.fit_mode
+                and not self.compare.isChecked() and self._can_show_tone_frame() and auto_sharpen_enabled(recipe)
+            )
             self.last_error = None
             self._failed_preview = False
             self.token += 1
@@ -5482,6 +5502,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 **({"tone_edit": True} if tone_edit else {}),
                 **({"engine_proxy": True} if engine_proxy else {}),
                 **({"release_priority": True} if settled_drag else {}),
+                **({"screen_auto_sharpen": True} if screen_auto_sharpen else {}),
                 **({"interactive_edge": interactive_edge} if interactive_edge is not None else {}),
                 **({"defer_repair": True} if defer_repair else {}),
                 **({"defer_reference": True} if not full and interactive_edge is None
@@ -5851,6 +5872,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 + (" · RAW 离线" if preview_quality.get("offline_raw") else "")
                 + (" · 方向预览" if preview_quality.get("orientation_proxy") else
                    " · 裁切预览" if preview_quality.get("crop_proxy") else
+                   " · 屏幕锐化预览" if preview_quality.get("screen_auto_sharpen") else
                    " · 交互预览" if preview_quality.get("approximate") else "")
                 + (" · 已确认除尘" if "outside_mask_changed_pixels" in current else ""),
                 reset=reset,

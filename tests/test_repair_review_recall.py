@@ -63,3 +63,26 @@ def test_recall_undo_redo_recolor_confirm_and_invalidation(tmp_path, monkeypatch
     assert dlg.clean.pixelColor(0, 0).red() == 24
     dlg.close()
     parent.close()
+
+
+def test_detection_concurrency_respects_settings_and_memory(tmp_path, monkeypatch):
+    import tifffile
+    from pure_rgb import workflow_performance
+    from pure_rgb.repair_bridge import _detection_environment
+
+    source = tmp_path / "source.tiff"
+    tifffile.imwrite(source, np.zeros((8, 12, 3), dtype=np.uint16), photometric="rgb")
+    monkeypatch.setattr(workflow_performance, "hardware_info", lambda: dict(cpu_count=8, total_memory_bytes=32 * 1024**3))
+    monkeypatch.setattr(workflow_performance, "system_memory_pressure", lambda: "normal")
+    for key in ("PURENEG_TIFF_WORKERS", "PURENEG_OVERLAP_MODELS", "PURENEG_CONSERVE_MEMORY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PURE_RGB_IO_THREADS", "3")
+    assert _detection_environment(source)["PURENEG_TIFF_WORKERS"] == "3"
+    assert _detection_environment(source)["PURENEG_OVERLAP_MODELS"] == "1"
+    monkeypatch.setenv("PURENEG_OVERLAP_MODELS", "0")
+    assert _detection_environment(source)["PURENEG_OVERLAP_MODELS"] == "0"
+    monkeypatch.setenv("PURENEG_CONSERVE_MEMORY", "1")
+    assert "PURENEG_TIFF_WORKERS" not in _detection_environment(source)
+    monkeypatch.delenv("PURENEG_CONSERVE_MEMORY")
+    monkeypatch.setattr(workflow_performance, "system_memory_pressure", lambda: "warning")
+    assert "PURENEG_TIFF_WORKERS" not in _detection_environment(source)

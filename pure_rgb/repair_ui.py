@@ -1259,17 +1259,23 @@ class RepairDialog(QDialog):
         self.refresh_actions()
         record = self.receipt["preview"]
         source = self.receipt["source"]
-        display = self.parent().display_icc
+        host = self.parent()
+        display = host.display_icc
+        target = getattr(host, "display_target", None)
+        cache = getattr(host, "display_cache", None)
         binding = self._review_binding()
         previous = self._visible_review
         cached_original = self.original if previous and binding and previous["binding"] == binding else None
         edits = deepcopy(self.receipt["edits"])
 
+        def review_image(packet):
+            if cache is not None and target is not None and target.icc == display:
+                return cache.get_interactive_image(packet, target)
+            return display_image(packet, display)
+
         def read():
-            clean, original = (
-                display_image(record, display),
-                cached_original if cached_original is not None else display_image(source, display),
-            )
+            clean = review_image(record)
+            original = cached_original if cached_original is not None else review_image(source)
             if sha256(record["mask_path"]) != record["mask_sha256"]:
                 raise ValueError("审核蒙版发生变化")
             mask = tifffile.imread(record["mask_path"]).squeeze()

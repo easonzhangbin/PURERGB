@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "三色 RAW 离线时，NegPy 原生模式可从已校验的线性缓存继续调色，查看 100% 原像素细节。\n"
-            "生成新的完整成片前，请将原始 RAW 接回原位置。"
+            "高光调节先更新画面，松手后按预览尺寸自动锐化。切到 100% 可按原像素检查细节。\n"
+            "切回引擎、撤销裁切及除尘笔画时，可复用已验证的预览。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

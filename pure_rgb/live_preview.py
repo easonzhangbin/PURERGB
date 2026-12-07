@@ -302,6 +302,8 @@ class LivePreview(QObject):
                     self.discard(event)
                 elif event.get("token") == self.latest:
                     if event["type"] == "result":
+                        if event.get("repair_source_offer"):
+                            self.repair_source_offer = event["repair_source_offer"]
                         self.ready.emit(event)
                     else:
                         self.failed.emit(self.latest, str(event.get("message") or "预览处理失败"))

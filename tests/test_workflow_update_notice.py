@@ -43,8 +43,9 @@ def test_installed_update_shows_changes_and_opens_that_release(notice, monkeypat
     notice.show_installed_release()
     assert notice.isVisible()
     assert f"已更新到 PURE RGB {release.APP_VERSION}" in notice.message.text()
-    assert "已校验的线性缓存" in notice.message.text() and "100% 原像素" in notice.message.text()
-    assert "生成新的完整成片" in notice.message.text() and "原始 RAW 接回原位置" in notice.message.text()
+    assert "按预览尺寸自动锐化" in notice.message.text()
+    assert "100%" in notice.message.text() and "按原像素" in notice.message.text()
+    assert "除尘" in notice.message.text()
     assert notice.open_button.text() == "查看更新说明"
     notice.open_button.click()
     assert visited == [QUrl(f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}")]

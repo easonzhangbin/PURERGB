@@ -299,6 +299,7 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
         "scope": "Rendered RGB16, existing experimental algorithms; not factory CMS or physical color calibration",
     }
     processor = None
+    repair_anchor = None
     preconfigured_flatfield = None
     decode_context = (
         render_decode_context(request, recipe, request.get("decode_anchor"))
@@ -612,6 +613,20 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
                 if only_mode == "native":
                     receipt_config, receipt_window = adjusted, actual_window
                     report["density_window"] = asdict(actual_window)
+            if smart and only_mode == "native" and source.flags.c_contiguous:
+                from .repair_render_anchor import checked_offer, measurement_identity
+
+                if request.get("transient_preview"):
+                    report["repair_measurement_identity"] = measurement_identity(
+                        recipe, roi, source, adjusted, actual_window)
+                elif request.get("repair_render_anchor"):
+                    diagnostic, repair_anchor = checked_offer(
+                        request, recipe, roi, source, adjusted, actual_window,
+                        want_color=not spatial_controls and bool(headroom or tonal_evs or (print_ev and not highlight_controls)),
+                    )
+                    if diagnostic is not None:
+                        report["smart_density_processing"] = diagnostic
+                        event("dust_render_diagnostics_reused")
             if spatial_controls:
                 from .spatial_workflow_v31 import encode_spatial_workflow
                 from .workflow_performance import system_memory_pressure
@@ -658,17 +673,25 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
                 if smart and area and area["version"] == 1:
                     from .metered_highlights import upgraded_area
 
-                    measured = smart_metering_receipt(source, roi, recipe, actual_window, config=adjusted,
-                                                     flatfield_draft=flatfield_draft)
+                    measured = report.get("smart_density_processing") or smart_metering_receipt(
+                        source, roi, recipe, actual_window, config=adjusted, flatfield_draft=flatfield_draft,
+                    )
                     area = upgraded_area(area, measured["highlight_evidence"])
                     if only_mode == "native":
                         report["smart_density_processing"] = measured
                 emit_event(type="progress", fraction=0.35, message="正在映射负片动态范围并生成正像…")
-                payload, headroom_info, float_info = _native_headroom_export(
-                    processor, adjusted, records, export, float_controls,
-                    strength=local_strength if headroom else 0, area=area,
-                    print_ev=print_ev, tonal_evs=tonal_evs,
-                )
+                if repair_anchor is not None:
+                    payload, anchor_report = repair_anchor
+                    headroom_info = anchor_report.get("native_headroom_processing")
+                    float_info = anchor_report.get("native_float_processing")
+                    processor.pure_native_print = anchor_report.get("native_print")
+                    event("dust_render_full_native_reused")
+                else:
+                    payload, headroom_info, float_info = _native_headroom_export(
+                        processor, adjusted, records, export, float_controls,
+                        strength=local_strength if headroom else 0, area=area,
+                        print_ev=print_ev, tonal_evs=tonal_evs,
+                    )
                 if headroom:
                     report["native_headroom_processing"] = headroom_info
                 else:

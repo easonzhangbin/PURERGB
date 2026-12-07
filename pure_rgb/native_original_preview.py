@@ -611,6 +611,16 @@ def try_original_density_screen(owner, request, recipe, mode, *, capture_only=Fa
     return _original_density_screen(owner, request, recipe, mode, capture_only=capture_only, base_only=base_only)
 
 
+def _screen_auto_sharpen_allowed(request, mode):
+    """A settled Fit may estimate the grain mask on its output grid."""
+    return (mode == "native" and request.get("tone_edit") is True
+            and request.get("screen_auto_sharpen") is True and request.get("defer_reference") is True
+            and "viewport" not in request and request.get("repair_plan") is None
+            and not any(request.get(key) for key in (
+                "full_resolution", "engine_proxy", "interactive_edge", "crop_locator", "review_zonal_highlights",
+            )))
+
+
 def _original_density_screen(owner, request, recipe, mode, *, capture_only, base_only):
     nikon = mode == "cool-shared-rgb" and bool(recipe.get("nikon_research_controls"))
     flex = mode == "flex-endpoint" and not any(
@@ -700,7 +710,8 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
             or wanted.export.paper_aspect_ratio != AspectRatio.ORIGINAL.value
             or wanted.export.icc_input_path or wanted.export.icc_output_path):
         return None
-    if wanted.lab.sharpen > 0 and wanted.lab.sharpen_auto_masking:
+    auto_sharpen = wanted.lab.sharpen > 0 and wanted.lab.sharpen_auto_masking
+    if auto_sharpen and (highlight or not _screen_auto_sharpen_allowed(request, mode)):
         return None
     stage = "base" if point_c41_supported(wanted) else "lab"
 
@@ -711,6 +722,10 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
     edge = request.get("interactive_edge")
     alternate_drag = bool((nikon or flex) and edge and not engine_proxy)
     fit_edge = request.get("fit_edge", 1400) if native_tone else 1400
+    if auto_sharpen:
+        # Match the regular Fit target. Auto masking measures gradients on this
+        # grid; the exact mask still needs the original-resolution Lab image.
+        fit_edge = min(fit_edge, 1400)
     if engine_proxy or alternate_drag:
         fit_edge = edge
     viewport = None
@@ -730,6 +745,8 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
         and lab.clahe_strength == lab.glow_amount == lab.halation_strength == 0
         and (lab.sharpen == 0 or lab.sharpen_method == SharpenMethod.USM)
     )
+    if auto_sharpen and not approximate:
+        return None
     if (engine_proxy or alternate_drag) and (highlight or stage == "lab" and step > 1 and not approximate):
         return None
     repair_proxy = (request.get("defer_repair") is True and native_tone and viewport is None
@@ -1040,6 +1057,8 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
             full_support_measurement=True, sample_step=step, full_output_size=size,
             native_tone_backend=cached["tone_backend"],
         )
+        if auto_sharpen:
+            owner.preview_quality.update(screen_auto_sharpen=True, label="屏幕锐化预览 · 100% 查看原像素")
         if viewport_proxy:
             owner.preview_quality["viewport_proxy"] = True
         event("native_preview_tone_backend", backend=cached["tone_backend"], sample_step=step,

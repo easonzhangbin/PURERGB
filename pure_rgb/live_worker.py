@@ -1260,10 +1260,13 @@ def main():
                     from .native_capture_proxy import capture_binding_for_display
 
                     capture_binding = capture_binding_for_display(session)
+            from .repair_render_anchor import offer_for_anchor
+            repair_offer = offer_for_anchor(getattr(session, "anchor", None)) if desktop and not interactive else None
             emit(
                 type="result",
                 token=request["token"],
                 records=records,
+                **({"repair_source_offer": repair_offer} if repair_offer else {}),
                 **({"capture_binding": capture_binding} if capture_binding else {}),
                 **({"crop_source": crop_source_record} if crop_source_record is not None else {}),
                 **({"interactive_frame": True} if interactive else {}),

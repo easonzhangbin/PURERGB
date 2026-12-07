@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
 import subprocess
@@ -49,7 +50,26 @@ def backend_identity(root=DEFAULT_BACKEND):
     }
 
 
-def run_cli(root, work_root, command, flags, on_progress=lambda event: None):
+def _detection_environment(source):
+    from .workflow_performance import hardware_info, system_memory_pressure
+
+    env = os.environ.copy()
+    hardware = hardware_info()
+    threads = env.get("PURE_RGB_IO_THREADS", str(hardware["cpu_count"]))
+    if not threads.isdecimal() or int(threads) < 2 or env.get("PURENEG_CONSERVE_MEMORY") == "1":
+        return env
+    if system_memory_pressure() != "normal" or (hardware["total_memory_bytes"] or 0) < 16 * 1024**3:
+        return env
+    with tifffile.TiffFile(source) as tif:
+        page = tif.pages[0]
+        # PURE Neg also uses 64 MP as the boundary for its large-scan memory path.
+        if page.imagewidth * page.imagelength <= 64_000_000:
+            env.setdefault("PURENEG_TIFF_WORKERS", str(min(4, int(threads))))
+            env.setdefault("PURENEG_OVERLAP_MODELS", "1")
+    return env
+
+
+def run_cli(root, work_root, command, flags, on_progress=lambda event: None, *, environment=None):
     root, work_root = Path(root).resolve(), Path(work_root).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
     argv = [
@@ -75,6 +95,7 @@ def run_cli(root, work_root, command, flags, on_progress=lambda event: None):
         process = subprocess.Popen(
             argv,
             cwd=root,
+            env=environment,
             stdout=subprocess.PIPE,
             stderr=stderr,
             text=True,
@@ -188,7 +209,10 @@ def verify_repair(source, cleaned, mask, *, source_identity=None):
         for start in range(0, shape[0], rows):
             band = slice(start, min(start + rows, shape[0]))
             mask_band = coverage[band]
-            changed = np.any(original(band) != actual(band), axis=2)
+            before_rgb, after_rgb = original(band), actual(band)
+            changed = before_rgb[..., 0] != after_rgb[..., 0]
+            changed |= before_rgb[..., 1] != after_rgb[..., 1]
+            changed |= before_rgb[..., 2] != after_rgb[..., 2]
             changed_pixels += int(np.count_nonzero(changed))
             mask_pixels += int(np.count_nonzero(mask_band))
             outside += int(np.count_nonzero(changed & (mask_band == 0)))
@@ -236,6 +260,7 @@ def prepare(request, on_progress):
             "sensitivity": request.get("sensitivity", 1),
         },
         on_progress,
+        environment=_detection_environment(source["path"]),
     )
     review = result["review"]
     if review["depth"] != 16:
