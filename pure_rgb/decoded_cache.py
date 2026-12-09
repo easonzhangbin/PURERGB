@@ -94,6 +94,14 @@ def cache_key(manifest, recipe, config_document, reference_shape):
         ),
         **({"flatfield_strength_curve": "exposure-stops-v1"}
            if recipe["flatfield"] and recipe.get("flatfield_strength", 1.0) > 1.0 else {}),
+        **({"flatfield_color_strength": float(recipe["flatfield_color_strength"])}
+           if recipe["flatfield"] and "flatfield_color_strength" in recipe else {}),
+        **({"flatfield_edge_boost": float(recipe["flatfield_edge_boost"])}
+           if recipe["flatfield"] and float(recipe.get("flatfield_edge_boost", 0.0)) > 0.0 else {}),
+        **({"flatfield_edge_h": float(recipe["flatfield_edge_h"])}
+           if recipe["flatfield"] and float(recipe.get("flatfield_edge_h", 0.0)) > 0.0 else {}),
+        **({"flatfield_edge_v": float(recipe["flatfield_edge_v"])}
+           if recipe["flatfield"] and float(recipe.get("flatfield_edge_v", 0.0)) > 0.0 else {}),
         "flatfield_reference_shape": list(reference_shape) if reference_shape else None,
         "rawpy": stamp,
     }

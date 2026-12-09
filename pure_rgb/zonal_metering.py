@@ -140,26 +140,47 @@ def _summary(values, weights):
     }
 
 
+_LOG_FLOOR_F32_LE = np.float32(LOG_FLOOR)
+
+
 def _measure_leaf(source, box, leaf_mask, selected_area, area):
     from .film_density_domain_v45 import film_domain_for
 
     domain = film_domain_for(source)
-    samples = np.asarray(source[box[1]:box[3], box[0]:box[2]], dtype=np.float64)
-    original = (np.asarray(domain.original[box[1]:box[3], box[0]:box[2]], dtype=np.float64)
-                if domain is not None else samples)
-    axes = (0, 1)
-    if leaf_mask is not None and selected_area != area:
-        samples = samples[leaf_mask]
-        original = original[leaf_mask]
-        axes = 0
-    nonpositive = np.array([
-        np.count_nonzero(original[..., channel] <= 0) for channel in range(3)
-    ], dtype=np.int64)
-    below_floor = np.array([
-        np.count_nonzero(original[..., channel] < LOG_FLOOR) for channel in range(3)
-    ], dtype=np.int64)
-    logs = samples if domain is not None else np.log10(np.maximum(samples, LOG_FLOOR))
-    median = np.median(logs, axis=axes).tolist()
+    raw_samples = source[box[1]:box[3], box[0]:box[2]]
+    raw_original = (domain.original[box[1]:box[3], box[0]:box[2]]
+                    if domain is not None else raw_samples)
+    masked = leaf_mask is not None and selected_area != area
+    if masked:
+        raw_samples = raw_samples[leaf_mask]
+        raw_original = raw_original[leaf_mask]
+    nonpositive = np.zeros(3, dtype=np.int64)
+    below_floor = np.zeros(3, dtype=np.int64)
+    orig_is_f32 = raw_original.dtype == np.float32
+    median = []
+    for channel in range(3):
+        orig_ch = raw_original[..., channel]
+        bf = int(np.count_nonzero(orig_ch <= _LOG_FLOOR_F32_LE if orig_is_f32 else orig_ch < LOG_FLOOR))
+        below_floor[channel] = bf
+        if bf:
+            nonpositive[channel] = int(np.count_nonzero(orig_ch <= 0.0))
+        ch = np.array(raw_samples[..., channel], order="C").ravel()
+        n = ch.size
+        mid = n // 2
+        if n & 1:
+            ch.partition(mid)
+            val = float(ch[mid])
+            median.append(val if domain is not None else math.log10(val if val > LOG_FLOOR else LOG_FLOOR))
+        else:
+            ch.partition((mid - 1, mid))
+            a, b = float(ch[mid - 1]), float(ch[mid])
+            if domain is not None:
+                median.append(0.5 * (a + b))
+            else:
+                median.append(0.5 * (
+                    math.log10(a if a > LOG_FLOOR else LOG_FLOOR)
+                    + math.log10(b if b > LOG_FLOOR else LOG_FLOOR)
+                ))
     return nonpositive, below_floor, median
 
 

@@ -29,7 +29,7 @@ from .density_matrix import (
 from .endpoint_study import FIT_REFERENCE_STRIDE, fit_endpoint_curve
 from .engines import check_reference_sources
 from .editing_render import experimental_positive
-from .flatfield import attach_calibration
+from .flatfield import apply_border_base_flatten, attach_calibration
 from .diagnostics import event, span
 from .decoded_cache import ImportDecodeCache, render_decode_context
 from .positive_post import post_codes
@@ -326,6 +326,10 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
         initial_config, preconfigured_flatfield = attach_calibration(
             initial_config, calibration, out / "calibration", recipe["raw"],
             strength=recipe.get("flatfield_strength", 1.0),
+            color_strength=recipe.get("flatfield_color_strength"),
+            edge_boost=recipe.get("flatfield_edge_boost", 0.0),
+            edge_h=recipe.get("flatfield_edge_h", 0.0),
+            edge_v=recipe.get("flatfield_edge_v", 0.0),
         )
         candidate.pure_flatfield_reference_shape = (
             (preconfigured_flatfield.get("provenance") or {})
@@ -413,6 +417,10 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
                 config, applied = attach_calibration(
                     config, calibration, out / "calibration", recipe["raw"],
                     strength=recipe.get("flatfield_strength", 1.0),
+                    color_strength=recipe.get("flatfield_color_strength"),
+                    edge_boost=recipe.get("flatfield_edge_boost", 0.0),
+            edge_h=recipe.get("flatfield_edge_h", 0.0),
+            edge_v=recipe.get("flatfield_edge_v", 0.0),
                 )
                 before = source[::64, ::64].copy()
                 if is_standard_import(recipe.get("raw_import")):
@@ -448,7 +456,14 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
             report["calibration"] = {
                 **applied,
                 "sampled_source_mean_absolute_change": sampled_change,
+                **({"border_flatten": float(recipe["flatfield_border_flatten"])}
+                   if float(recipe.get("flatfield_border_flatten", 0.0)) > 0.0 else {}),
             }
+        if recipe.get("flatfield") and float(recipe.get("flatfield_border_flatten", 0.0)) > 0.0 and prepared_source is None:
+            source = apply_border_base_flatten(source, float(recipe["flatfield_border_flatten"]))
+            cached_src = getattr(processor, "_source_cache_value", None)
+            if cached_src is not None:
+                processor._source_cache_value = (source, *cached_src[1:])
         raw_receipt = frozen_import_receipt(processor)
         if raw_receipt is not None:
             report["raw_import_receipt"] = raw_receipt

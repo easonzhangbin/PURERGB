@@ -29,6 +29,16 @@ def source_recipe_identity(recipe):
     return {
         **{key: recipe.get(key) for key in fields},
         "flatfield_strength": float(recipe.get("flatfield_strength", 1.0)) if recipe.get("flatfield") else 1.0,
+        **({"flatfield_color_strength": float(recipe["flatfield_color_strength"])}
+           if recipe.get("flatfield") and "flatfield_color_strength" in recipe else {}),
+        **({"flatfield_edge_boost": float(recipe["flatfield_edge_boost"])}
+           if recipe.get("flatfield") and float(recipe.get("flatfield_edge_boost", 0.0)) > 0.0 else {}),
+        **({"flatfield_edge_h": float(recipe["flatfield_edge_h"])}
+           if recipe.get("flatfield") and float(recipe.get("flatfield_edge_h", 0.0)) > 0.0 else {}),
+        **({"flatfield_edge_v": float(recipe["flatfield_edge_v"])}
+           if recipe.get("flatfield") and float(recipe.get("flatfield_edge_v", 0.0)) > 0.0 else {}),
+        **({"flatfield_border_flatten": float(recipe["flatfield_border_flatten"])}
+           if recipe.get("flatfield") and float(recipe.get("flatfield_border_flatten", 0.0)) > 0.0 else {}),
         **({"chromatic_aberration": True} if recipe.get("chromatic_aberration") else {}),
         **({"lens_profile": recipe["lens_profile"]} if recipe.get("lens_profile") else {}),
     }
@@ -123,6 +133,11 @@ def checked_recipe(recipe, *, verify_resources=True):
         "output_orientation",
         "flatfield",
         "flatfield_strength",
+        "flatfield_color_strength",
+        "flatfield_edge_boost",
+        "flatfield_edge_h",
+        "flatfield_edge_v",
+        "flatfield_border_flatten",
         "cool_tone",
         "native_controls",
         "native_float_controls",
@@ -151,15 +166,52 @@ def checked_recipe(recipe, *, verify_resources=True):
         from .metered_highlights import checked_area
         result["metered_highlight_area"] = checked_area(result["metered_highlight_area"])
     if "flatfield_strength" in result:
-        strength = result["flatfield_strength"]
-        if (
-            isinstance(strength, bool)
-            or not isinstance(strength, (int, float))
-            or not math.isfinite(strength)
-            or not 0 <= strength <= 2
-        ):
-            raise ValueError("平场强度需为 0..2 的数")
-        result["flatfield_strength"] = float(strength)
+        from .flatfield import validate_flatfield_strength
+
+        result["flatfield_strength"] = validate_flatfield_strength(
+            result["flatfield_strength"], "平场强度"
+        )
+    if "flatfield_color_strength" in result:
+        color_strength = result["flatfield_color_strength"]
+        if color_strength is None:
+            result.pop("flatfield_color_strength")
+        else:
+            from .flatfield import validate_flatfield_strength
+
+            color_strength = validate_flatfield_strength(color_strength, "平场色彩强度")
+            if color_strength == result.get("flatfield_strength", 1.0):
+                result.pop("flatfield_color_strength")
+            else:
+                result["flatfield_color_strength"] = color_strength
+    for field, title in (
+        ("flatfield_edge_boost", "平场边缘补强"),
+        ("flatfield_edge_h", "平场左右补强"),
+        ("flatfield_edge_v", "平场上下补强"),
+    ):
+        if field in result:
+            edge_val = result[field]
+            if edge_val is None:
+                result.pop(field)
+            else:
+                from .flatfield import validate_flatfield_edge_boost
+
+                edge_val = validate_flatfield_edge_boost(edge_val, title)
+                if edge_val <= 0.0:
+                    result.pop(field)
+                else:
+                    result[field] = edge_val
+    if "flatfield_border_flatten" in result:
+        border_flatten = result["flatfield_border_flatten"]
+        if border_flatten is None:
+            result.pop("flatfield_border_flatten")
+        else:
+            from .flatfield import validate_flatfield_border_flatten
+
+            border_flatten = validate_flatfield_border_flatten(border_flatten, "片基残差拉平")
+            if border_flatten <= 0.0:
+                result.pop("flatfield_border_flatten")
+            else:
+                result["flatfield_border_flatten"] = border_flatten
     if "common_positive_controls" in result:
         from .common_positive import checked_common_positive_controls
 

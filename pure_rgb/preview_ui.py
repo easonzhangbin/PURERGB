@@ -449,6 +449,7 @@ class Canvas(QWidget):
         self.interactive_mode_text = mode_text if image is not None else None
         self._fit_interactive_image = fit_image
         if image is not None:
+            self.clear_detail()
             # This packet arrives on the GUI thread already colour-managed.
             # Present it in this event instead of waiting for a second update.
             if mode_changed:
@@ -622,7 +623,7 @@ class Canvas(QWidget):
         painter.drawImage(bitmap, image)
         painter.restore()
 
-    def paint_photos(self, painter):
+    def paint_photos(self, painter, *, include_detail=True):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         image = self.displayed_image()
         if image is self.interactive_image and self._fit_interactive_image:
@@ -634,7 +635,7 @@ class Canvas(QWidget):
         else:
             target = self._photo_area()
         painter.drawImage(target, image)
-        if image is self.current:
+        if include_detail and image is self.current:
             self._paint_detail(painter, self._detail_current)
         if self.split and self.reference:
             painter.save()
@@ -642,7 +643,8 @@ class Canvas(QWidget):
                 QRectF(0, 0, self.width() * self.fraction, self.height()), Qt.ClipOperation.IntersectClip
             )
             painter.drawImage(target, self.reference)
-            self._paint_detail(painter, self._detail_reference)
+            if include_detail:
+                self._paint_detail(painter, self._detail_reference)
             painter.restore()
 
     def paintEvent(self, event):
@@ -654,7 +656,7 @@ class Canvas(QWidget):
                 self.rect(), Qt.AlignmentFlag.AlignCenter, self.empty_message
             )
             return
-        self.paint_photos(painter)
+        self.paint_photos(painter, include_detail=not self.fit_mode)
         if self.split and self.reference:
             x = self.width() * self.fraction
             painter.setPen(QPen(QColor("#F0A055"), 2))

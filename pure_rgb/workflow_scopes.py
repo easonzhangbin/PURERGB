@@ -14,7 +14,6 @@ from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from .preview_alpha_clip_v45 import rounded_preview_path
-from .workflow_glass import WORKFLOW_ACCENT
 
 
 SCOPE_MODES = {"waveform": "波形图", "parade": "RGB分量图", "histogram": "直方图"}
@@ -115,16 +114,24 @@ class ScopeData:
             self.waveform, self.parade, self.histogram, self.clipped_counts))
 
 
-def _sample_grid(pixels, maximum):
-    height, width = pixels.shape[:2]
+def scope_sample_indices(shape, maximum=1_048_576):
+    """Return exact (y, x) index arrays used by compute_scopes for ``shape``."""
+    height, width = int(shape[0]), int(shape[1])
     if height * width <= maximum:
-        return pixels, np.arange(width, dtype=np.int64)
+        return np.arange(height, dtype=np.int64), np.arange(width, dtype=np.int64)
     scale = math.sqrt(maximum / (height * width))
     rows, columns = max(1, int(height * scale)), max(1, int(width * scale))
     rows = min(height, rows, maximum)
     columns = min(width, columns, max(1, maximum // rows))
-    y = np.linspace(0, height - 1, rows, dtype=np.int64)
-    x = np.linspace(0, width - 1, columns, dtype=np.int64)
+    return np.linspace(0, height - 1, rows, dtype=np.int64), np.linspace(0, width - 1, columns, dtype=np.int64)
+
+
+def _sample_grid(pixels, maximum):
+    height, width = pixels.shape[:2]
+    if height * width <= maximum:
+        return pixels, np.arange(width, dtype=np.int64)
+    y, x = scope_sample_indices(pixels.shape, maximum)
+    rows, columns = len(y), len(x)
     if not pixels.flags.c_contiguous:
         return pixels[np.ix_(y, x)], x
     if rows == 1:
@@ -141,26 +148,14 @@ def _sample_grid(pixels, maximum):
     return sampled, x
 
 
-def compute_scopes(pixels, *, max_pixels=1_048_576):
-    """Compute readonly 256-bin scope counts from a bounded spatial grid.
-
-    Saturation counts describe exact RGB16 endpoints (0 and 65535), whereas
-    histogram bins each contain 256 adjacent codes. Input pixels are never
-    changed. Even a one-row/one-column image respects the sampling bound.
-    """
-    pixels = np.asarray(pixels)
-    if (pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3
-            or not pixels.shape[0] or not pixels.shape[1]):
-        raise ValueError("示波器需要非空 RGB16 输出像素")
-    if type(max_pixels) is not int or not 1 <= max_pixels <= 1_048_576:
-        raise ValueError("示波器取样上限必须为正整数，且不超过 1,048,576 像素")
-    sampled, source_columns = _sample_grid(pixels, max_pixels)
+def compute_scopes_from_sampled(sampled, source_shape, source_columns):
+    """Compute readonly 256-bin ScopeData from already-gathered RGB16 samples."""
     height, width = sampled.shape[:2]
     values = sampled.astype(np.uint32)
     # Integer arithmetic makes primary and clipping bins platform independent.
     brightness = ((values[..., 0] * 2126 + values[..., 1] * 7152
                    + values[..., 2] * 722 + 5000) // 10000) >> 8
-    columns = (source_columns * (_BINS - 1) // max(1, pixels.shape[1] - 1)).astype(np.uint32)
+    columns = (source_columns * (_BINS - 1) // max(1, int(source_shape[1]) - 1)).astype(np.uint32)
     columns = np.broadcast_to(columns, (height, width))
 
     def density(levels):
@@ -177,8 +172,25 @@ def compute_scopes(pixels, *, max_pixels=1_048_576):
     for array in (waveform, parade, histogram, clipped):
         array.setflags(write=False)
     return ScopeData(waveform=waveform, parade=parade, histogram=histogram,
-                     clipped_counts=clipped, source_shape=tuple(pixels.shape),
+                     clipped_counts=clipped, source_shape=tuple(int(v) for v in source_shape),
                      sampled_shape=tuple(sampled.shape), sample_count=height * width)
+
+
+def compute_scopes(pixels, *, max_pixels=1_048_576):
+    """Compute readonly 256-bin scope counts from a bounded spatial grid.
+
+    Saturation counts describe exact RGB16 endpoints (0 and 65535), whereas
+    histogram bins each contain 256 adjacent codes. Input pixels are never
+    changed. Even a one-row/one-column image respects the sampling bound.
+    """
+    pixels = np.asarray(pixels)
+    if (pixels.dtype != np.uint16 or pixels.ndim != 3 or pixels.shape[2] != 3
+            or not pixels.shape[0] or not pixels.shape[1]):
+        raise ValueError("示波器需要非空 RGB16 输出像素")
+    if type(max_pixels) is not int or not 1 <= max_pixels <= 1_048_576:
+        raise ValueError("示波器取样上限必须为正整数，且不超过 1,048,576 像素")
+    sampled, source_columns = _sample_grid(pixels, max_pixels)
+    return compute_scopes_from_sampled(sampled, pixels.shape, source_columns)
 
 
 def _density_image(counts, color):
@@ -380,21 +392,17 @@ class ScopePanel(QWidget):
             self.button_group.addButton(control)
             self.mode_buttons[mode] = control
             row.addWidget(control, 1)
+        from .workflow_stage_navigation import StageNavigation
+
+        self.mode_lens = StageNavigation(self.mode_row, self.mode_buttons, stage_actions=False)
         self.mode_buttons[self._mode].setChecked(True)
-        self.setStyleSheet(f"""
-            QWidget#scopeModeRow {{background:rgba(255,255,255,16);border-radius:8px;}}
-            QToolButton {{font-size:11px;border:0;border-radius:6px;padding:0 3px;color:#d3d9df;background:transparent;}}
-            QToolButton:hover {{background:rgba(255,255,255,22);}}
-            QToolButton:checked {{color:white;background:{WORKFLOW_ACCENT};}}
-            QToolButton:focus {{border:1px solid rgba(255,194,158,200);}}
-            QToolButton[nativeMaterial="true"] {{background:transparent;}}
-        """)
+        self.mode_lens.select(self._mode, animate=False)
         column.addWidget(self.mode_row)
         self.plot = ScopePlot(self)
         column.addWidget(self.plot, 1)
         self.caption = QLabel("输出 RGB · 预览取样", self)
         self.caption.setObjectName("muted")
-        self.caption.setStyleSheet("font-size:10px;color:#aab1b8;")
+        self.caption.setProperty("scopeCaption", True)
         self.caption.setToolTip("0–100% 为输出 RGB 信号码值，取自显示器 ICC 转换前的预览像素。\n"
                                 "Y′ 为 RGB 加权信号亮度；直方图纵向为对数像素数。")
         column.addWidget(self.caption)
@@ -410,6 +418,7 @@ class ScopePanel(QWidget):
         self.mode_buttons[mode].setChecked(True)
         if self._mode != mode:
             self._mode = mode
+            self.mode_lens.select(mode)
             self.plot.set_mode(mode)
             self.mode_changed.emit(mode)
 

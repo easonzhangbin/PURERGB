@@ -43,8 +43,8 @@ def test_installed_update_shows_changes_and_opens_that_release(notice, monkeypat
     notice.show_installed_release()
     assert notice.isVisible()
     assert f"已更新到 PURE RGB {release.APP_VERSION}" in notice.message.text()
-    assert "按预览尺寸自动锐化" in notice.message.text()
-    assert "100%" in notice.message.text() and "按原像素" in notice.message.text()
+    assert "平场" in notice.message.text()
+    assert "色彩引擎" in notice.message.text()
     assert "除尘" in notice.message.text()
     assert notice.open_button.text() == "查看更新说明"
     notice.open_button.click()

@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "高光调节先更新画面，松手后按预览尺寸自动锐化。切到 100% 可按原像素检查细节。\n"
-            "切回引擎、撤销裁切及除尘笔画时，可复用已验证的预览。"
+            "新增平场实时高清预览、方向边缘补强与片基残差拉平；任意阶段可直接裁切，切回色彩引擎不再丢失预览。\n"
+            "除尘审核默认关闭检测圈并大幅提升大图绘制、蒙版更新与校验速度；全面升级 macOS 液态玻璃交互。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

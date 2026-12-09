@@ -695,7 +695,17 @@ class WorkflowProject:
         if self._recipe_autosave_pending:
             self.save()
 
-    def _shared_flatfield(self, photo, *, strength=None):
+    def _shared_flatfield(
+        self,
+        photo,
+        *,
+        strength=None,
+        color_strength=...,
+        edge_boost=...,
+        edge_h=...,
+        edge_v=...,
+        border_flatten=...,
+    ):
         """One source gain per photo, without copying engine color controls."""
         if "flatfield_input" not in photo:
             photo["flatfield_input"] = photo["drafts"].get(photo["engine"], photo["base"]).get("flatfield")
@@ -703,24 +713,84 @@ class WorkflowProject:
         if path is not None and (type(path) is not str or not path):
             raise ValueError("平场源需要增益配置路径")
         drafts = photo["drafts"]
+        preferred = (drafts.get("native", {}), *drafts.values())
         if strength is None:
             # Older projects could create an engine draft without copying the
             # strength; the original Native draft carries the applied value.
-            preferred = (drafts.get("native", {}), *drafts.values())
             strength = next((draft["flatfield_strength"] for draft in preferred
                              if "flatfield_strength" in draft), 1.0)
+        if color_strength is ...:
+            color_strength = next((draft["flatfield_color_strength"] for draft in preferred
+                                   if "flatfield_color_strength" in draft), None)
+        if edge_boost is ...:
+            edge_boost = next((draft["flatfield_edge_boost"] for draft in preferred
+                               if "flatfield_edge_boost" in draft), 0.0)
+        if edge_h is ...:
+            edge_h = next((draft["flatfield_edge_h"] for draft in preferred
+                           if "flatfield_edge_h" in draft), 0.0)
+        if edge_v is ...:
+            edge_v = next((draft["flatfield_edge_v"] for draft in preferred
+                           if "flatfield_edge_v" in draft), 0.0)
+        if border_flatten is ...:
+            border_flatten = next((draft["flatfield_border_flatten"] for draft in preferred
+                                   if "flatfield_border_flatten" in draft), 0.0)
         for engine, recipe in drafts.items():
             strength_changed = bool(path and recipe.get("flatfield_strength", 1.0) != strength)
-            if recipe.get("flatfield") != path or strength_changed:
-                fields = {"flatfield_strength": strength} if strength_changed else {}
-                drafts[engine] = checked_recipe({**recipe, "flatfield": path, **fields})
+            target_color = None if color_strength == strength else color_strength
+            color_changed = bool(path and recipe.get("flatfield_color_strength") != target_color)
+            target_edge = None if not edge_boost else float(edge_boost)
+            edge_changed = bool(path and recipe.get("flatfield_edge_boost") != target_edge)
+            target_edge_h = None if not edge_h else float(edge_h)
+            edge_h_changed = bool(path and recipe.get("flatfield_edge_h") != target_edge_h)
+            target_edge_v = None if not edge_v else float(edge_v)
+            edge_v_changed = bool(path and recipe.get("flatfield_edge_v") != target_edge_v)
+            target_border = None if not border_flatten else float(border_flatten)
+            border_changed = bool(path and recipe.get("flatfield_border_flatten") != target_border)
+            if (
+                recipe.get("flatfield") != path
+                or strength_changed
+                or color_changed
+                or edge_changed
+                or edge_h_changed
+                or edge_v_changed
+                or border_changed
+            ):
+                updated = {**recipe, "flatfield": path}
+                if strength_changed:
+                    updated["flatfield_strength"] = strength
+                if color_changed:
+                    if target_color is None:
+                        updated.pop("flatfield_color_strength", None)
+                    else:
+                        updated["flatfield_color_strength"] = target_color
+                if edge_changed:
+                    if target_edge is None:
+                        updated.pop("flatfield_edge_boost", None)
+                    else:
+                        updated["flatfield_edge_boost"] = target_edge
+                if edge_h_changed:
+                    if target_edge_h is None:
+                        updated.pop("flatfield_edge_h", None)
+                    else:
+                        updated["flatfield_edge_h"] = target_edge_h
+                if edge_v_changed:
+                    if target_edge_v is None:
+                        updated.pop("flatfield_edge_v", None)
+                    else:
+                        updated["flatfield_edge_v"] = target_edge_v
+                if border_changed:
+                    if target_border is None:
+                        updated.pop("flatfield_border_flatten", None)
+                    else:
+                        updated["flatfield_border_flatten"] = target_border
+                drafts[engine] = checked_recipe(updated)
         return path
 
-    def set_flatfield(self, path, *, strength=None):
+    def set_flatfield(self, path, *, strength=None, color_strength=...):
         photo = self.photo()
         path = str(Path(path).resolve(strict=True)) if path is not None else None
         label = "应用平场矫正" if path else "移除平场矫正"
-        self._set_flatfield(photo, path, strength, label)
+        self._set_flatfield(photo, path, strength, label, color_strength=color_strength)
 
     def flatfield_default(self):
         """The roll's import default, including an explicitly disabled gain."""
@@ -732,8 +802,19 @@ class WorkflowProject:
             recipe = photo["drafts"].get(photo["engine"], photo["base"])
             path = photo.get("flatfield_input", recipe.get("flatfield"))
             if path:
-                return dict(path=path, strength=recipe.get("flatfield_strength", 1.0), enabled=True,
-                            name=self.flatfield_name(path))
+                result = dict(path=path, strength=recipe.get("flatfield_strength", 1.0), enabled=True,
+                              name=self.flatfield_name(path))
+                if "flatfield_color_strength" in recipe:
+                    result["color_strength"] = recipe["flatfield_color_strength"]
+                if float(recipe.get("flatfield_edge_boost", 0.0)) > 0.0:
+                    result["edge_boost"] = float(recipe["flatfield_edge_boost"])
+                if float(recipe.get("flatfield_edge_h", 0.0)) > 0.0:
+                    result["edge_h"] = float(recipe["flatfield_edge_h"])
+                if float(recipe.get("flatfield_edge_v", 0.0)) > 0.0:
+                    result["edge_v"] = float(recipe["flatfield_edge_v"])
+                if float(recipe.get("flatfield_border_flatten", 0.0)) > 0.0:
+                    result["border_flatten"] = float(recipe["flatfield_border_flatten"])
+                return result
         return None
 
     def flatfield_name(self, path):
@@ -743,10 +824,33 @@ class WorkflowProject:
         setting = self.data.get("flatfield_default") or {}
         return setting.get("name") if setting.get("path") == path and setting.get("name") else Path(path).name
 
-    def apply_flatfield_default(self, path, *, strength=1.0):
+    def apply_flatfield_default(
+        self,
+        path,
+        *,
+        strength=1.0,
+        color_strength=None,
+        edge_boost=0.0,
+        edge_h=0.0,
+        edge_v=0.0,
+        border_flatten=0.0,
+    ):
         """Apply one source choice to every supported group in one saved edit."""
-        if type(strength) not in (int, float) or not 0 <= strength <= 2:
-            raise ValueError("平场强度需为 0..2 的数")
+        from .flatfield import (
+            validate_flatfield_border_flatten,
+            validate_flatfield_edge_boost,
+            validate_flatfield_strength,
+        )
+
+        strength = validate_flatfield_strength(strength, "平场强度")
+        if color_strength is not None:
+            color_strength = validate_flatfield_strength(color_strength, "平场色彩强度")
+            if color_strength == strength:
+                color_strength = None
+        edge_boost = validate_flatfield_edge_boost(edge_boost, "平场边缘补强")
+        edge_h = validate_flatfield_edge_boost(edge_h, "平场左右补强")
+        edge_v = validate_flatfield_edge_boost(edge_v, "平场上下补强")
+        border_flatten = validate_flatfield_border_flatten(border_flatten, "片基残差拉平")
         path = str(Path(path).resolve(strict=True)) if path is not None else None
         previous_default = self.data.get("flatfield_default")
         had_default = "flatfield_default" in self.data
@@ -754,11 +858,38 @@ class WorkflowProject:
         for photo in self.photos:
             if photo["source_mode"] == "bw" or photo["base"].get("raw_import") == "standard-cfa-dng-v1":
                 continue
-            drafts = {engine: checked_recipe({**recipe, "flatfield": path, "flatfield_strength": strength})
-                      for engine, recipe in photo["drafts"].items()}
+            drafts = {}
+            for engine, recipe in photo["drafts"].items():
+                updated = {**recipe, "flatfield": path, "flatfield_strength": strength}
+                if color_strength is None or path is None:
+                    updated.pop("flatfield_color_strength", None)
+                else:
+                    updated["flatfield_color_strength"] = color_strength
+                for key, val in (
+                    ("flatfield_edge_boost", edge_boost),
+                    ("flatfield_edge_h", edge_h),
+                    ("flatfield_edge_v", edge_v),
+                    ("flatfield_border_flatten", border_flatten),
+                ):
+                    if val <= 0.0 or path is None:
+                        updated.pop(key, None)
+                    else:
+                        updated[key] = val
+                drafts[engine] = checked_recipe(updated)
             updates.append((photo, dict(photo), drafts, self._edit_history(photo)))
-        self.data["flatfield_default"] = dict(path=path, strength=strength, enabled=path is not None,
-                                             name=self.flatfield_name(path) if path else None)
+        default_doc = dict(path=path, strength=strength, enabled=path is not None,
+                           name=self.flatfield_name(path) if path else None)
+        if path is not None and color_strength is not None:
+            default_doc["color_strength"] = color_strength
+        if path is not None and edge_boost > 0.0:
+            default_doc["edge_boost"] = edge_boost
+        if path is not None and edge_h > 0.0:
+            default_doc["edge_h"] = edge_h
+        if path is not None and edge_v > 0.0:
+            default_doc["edge_v"] = edge_v
+        if path is not None and border_flatten > 0.0:
+            default_doc["border_flatten"] = border_flatten
+        self.data["flatfield_default"] = default_doc
         for photo, _, drafts, _ in updates:
             photo.update(drafts=drafts, flatfield_input=path)
             photo.pop("geometry", None)
@@ -791,21 +922,44 @@ class WorkflowProject:
             photo["flatfield_inheritance_warning"] = "默认平场文件已不存在，请重新选择参考后再导入。"
             return
         photo["flatfield_input"] = path
+        color_field = ({"flatfield_color_strength": setting["color_strength"]}
+                       if "color_strength" in setting and setting["color_strength"] is not None else {})
+        edge_field = {
+            key: setting[name]
+            for key, name in (
+                ("flatfield_edge_boost", "edge_boost"),
+                ("flatfield_edge_h", "edge_h"),
+                ("flatfield_edge_v", "edge_v"),
+                ("flatfield_border_flatten", "border_flatten"),
+            )
+            if float(setting.get(name, 0.0)) > 0.0
+        }
         photo["drafts"] = {engine: checked_recipe({**draft, "flatfield": path,
-                                                  "flatfield_strength": setting.get("strength", 1.0)})
+                                                  "flatfield_strength": setting.get("strength", 1.0),
+                                                  **color_field, **edge_field})
                            for engine, draft in photo["drafts"].items()}
 
-    def set_flatfield_strength(self, strength):
+    def set_flatfield_strength(self, strength, *, color_strength=...):
         if strength is None:
-            raise ValueError("平场强度需为 0..2 的数")
+            raise ValueError("平场强度需为 0..4 的数")
         photo = self.photo()
-        self._set_flatfield(photo, self._shared_flatfield(photo), strength, "调整平场强度")
+        self._set_flatfield(photo, self._shared_flatfield(photo), strength, "调整平场强度",
+                            color_strength=color_strength)
 
-    def _set_flatfield(self, photo, path, strength, label):
+    def _set_flatfield(self, photo, path, strength, label, *, color_strength=...):
         history = self._edit_history(photo)
         fields = {"flatfield_strength": strength} if strength is not None else {}
-        drafts = {engine: checked_recipe({**recipe, "flatfield": path, **fields})
-                  for engine, recipe in photo["drafts"].items()}
+        drafts = {}
+        for engine, recipe in photo["drafts"].items():
+            updated = {**recipe, "flatfield": path, **fields}
+            if color_strength is not ...:
+                if color_strength is None or path is None:
+                    updated.pop("flatfield_color_strength", None)
+                else:
+                    updated["flatfield_color_strength"] = color_strength
+            elif path is None:
+                updated.pop("flatfield_color_strength", None)
+            drafts[engine] = checked_recipe(updated)
         prior = dict(photo)
         photo.update(drafts=drafts, flatfield_input=path)
         photo.pop("geometry", None)
@@ -1097,6 +1251,11 @@ class WorkflowProject:
             recipe["flatfield"] = flatfield
             if flatfield and "flatfield_strength" in source_draft:
                 recipe["flatfield_strength"] = source_draft["flatfield_strength"]
+            if flatfield and "flatfield_color_strength" in source_draft:
+                recipe["flatfield_color_strength"] = source_draft["flatfield_color_strength"]
+            for field in ("flatfield_edge_boost", "flatfield_edge_h", "flatfield_edge_v", "flatfield_border_flatten"):
+                if flatfield and field in source_draft:
+                    recipe[field] = source_draft[field]
             if engine == "nikon":
                 recipe["nikon_research_controls"] = nikon_controls()
             elif engine == "flex":
@@ -1177,7 +1336,15 @@ class WorkflowProject:
         self._set_shared_crop(photo, checked)
         self._set_shared_straighten(photo, straighten_values(checked, photo["engine"]))
         photo["flatfield_input"] = checked.get("flatfield")
-        self._shared_flatfield(photo, strength=checked.get("flatfield_strength", 1.0))
+        self._shared_flatfield(
+            photo,
+            strength=checked.get("flatfield_strength", 1.0),
+            color_strength=checked.get("flatfield_color_strength"),
+            edge_boost=checked.get("flatfield_edge_boost", 0.0),
+            edge_h=checked.get("flatfield_edge_h", 0.0),
+            edge_v=checked.get("flatfield_edge_v", 0.0),
+            border_flatten=checked.get("flatfield_border_flatten", 0.0),
+        )
         photo["measurement"] = self._measurement_from_recipe(
             checked, photo["engine"], photo.get("measurement")
         )
@@ -1200,7 +1367,9 @@ class WorkflowProject:
             raise ValueError("请先完成照片导入")
         imported = self.workspace.job(photo["initial_job"])["recipe"]
         recipe = {**photo["base"], "roi": deepcopy(photo["analysis_roi"])}
-        for field in ("raw_import", "flatfield", "flatfield_strength", "registration_check", "lens_correction",
+        for field in ("raw_import", "flatfield", "flatfield_strength", "flatfield_color_strength",
+                      "flatfield_edge_boost", "flatfield_edge_h", "flatfield_edge_v", "flatfield_border_flatten",
+                      "registration_check", "lens_correction",
                       "chromatic_aberration", "lens_profile"):
             if field in imported:
                 recipe[field] = deepcopy(imported[field])

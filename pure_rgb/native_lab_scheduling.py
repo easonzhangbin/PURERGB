@@ -148,6 +148,20 @@ def schedule_lab_grids(shape, config, context, grids, *, tile_pixels=None):
         scheduled_pixels = tile_width * sum(high - low for _, _, low, high in bands)
         if scheduled_pixels <= source_pixels * 0.85:
             return LabGridSchedule(tuple(grids), source_pixels, scheduled_pixels, left, right, tuple(bands))
+    # On 24MP–96MP sensors, if a full-height Fit or zoomed-out viewport exceeds
+    # 0.85× even with 8M-pixel bands, still stream fused ~16M-pixel bands so
+    # peak working RAM stays ~600 MiB instead of allocating 4+ GiB of full-grid
+    # normalized/printed/Lab intermediates.
+    if tile_pixels is None and source_pixels >= 16_000_000:
+        capacity = shared_tile_capacity()
+        rows = max(1, capacity // tile_width)
+        bands = []
+        for start in range(top, bottom, rows):
+            end = min(start + rows, bottom)
+            bands.append((start, end, max(0, start - halo), min(height, end + halo)))
+        scheduled_pixels = tile_width * sum(high - low for _, _, low, high in bands)
+        if scheduled_pixels <= source_pixels * 1.12:
+            return LabGridSchedule(tuple(grids), source_pixels, scheduled_pixels, left, right, tuple(bands))
     return None
 
 

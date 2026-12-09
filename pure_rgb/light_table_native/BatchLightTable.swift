@@ -2496,7 +2496,7 @@ final class BatchLightTableController: NSWindowController, NSWindowDelegate {
         button.tag = action.rawValue
         button.toolTip = label
         button.setAccessibilityLabel(label)
-        return StudioStyle.actionControl(button, horizontal: 10)
+        return StudioStyle.actionControl(button)
     }
 
     private var headingTitle: String {
@@ -2561,9 +2561,9 @@ final class BatchLightTableController: NSWindowController, NSWindowDelegate {
                                             title: L10n.surface("伽马"), hint: L10n.surface("向左压暗中间调，向右提亮中间调。1.00 为原始中间调。"))
         confirmFilmLight.toolTip = L10n.surface("记录曝光、亮部、暗部、伽马和屏幕 HDR 余量。")
         confirmFilmLight.widthAnchor.constraint(greaterThanOrEqualToConstant: 60).isActive = true
-        footerViews.append(StudioStyle.actionControl(confirmFilmLight, horizontal: 8))
+        footerViews.append(StudioStyle.actionControl(confirmFilmLight))
         #endif
-        footerViews.append(next)
+        footerViews.append(StudioStyle.actionControl(next))
         #if PURENEG_TONE_CALIBRATION
         setFilmLightControlsEnabled(false)
         let toneControls = horizontal([exposureControl, brightnessControl, shadowsControl, gammaControl])

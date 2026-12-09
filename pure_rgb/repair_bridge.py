@@ -1,11 +1,13 @@
 """Installed PURE Neg CLI transactions. Never edit its signed review records."""
 
 import hashlib
+import io
 import json
 import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
 import subprocess
+import threading
 
 import numpy as np
 import tifffile
@@ -16,10 +18,11 @@ from .raw_import import file_identity
 from .workspace import write_json
 
 DEFAULT_BACKEND = Path("/Applications/PURE Neg.app/Contents/Resources")
+_BACKEND_CACHE_LOCK = threading.RLock()
+_BACKEND_IDENTITY_CACHE = None
 
 
-def backend_identity(root=DEFAULT_BACKEND):
-    root = Path(root).resolve(strict=True)
+def _backend_stat_stamp(root):
     names = [
         "runtime/node",
         "runtime/image-codec",
@@ -29,8 +32,7 @@ def backend_identity(root=DEFAULT_BACKEND):
         "src/tiff.cjs",
         "src/brush.cjs",
     ]
-    assets = {name: sha256(root / name) for name in names}
-    # Include engine and learned-model resources, not brand artwork or support images.
+    seen = set(names)
     for directory in (
         root / "src",
         root / "vendor",
@@ -39,18 +41,43 @@ def backend_identity(root=DEFAULT_BACKEND):
         for path in sorted(directory.rglob("*")):
             if path.is_file():
                 name = str(path.relative_to(root))
-                if name not in assets:
-                    assets[name] = sha256(path)
-    return {
+                if name not in seen:
+                    seen.add(name)
+                    names.append(name)
+    return tuple((name, file_identity(root / name)) for name in names)
+
+
+def backend_identity(root=DEFAULT_BACKEND):
+    global _BACKEND_IDENTITY_CACHE
+    root = Path(root).resolve(strict=True)
+    stamp = (str(root), _backend_stat_stamp(root))
+    with _BACKEND_CACHE_LOCK:
+        cached = _BACKEND_IDENTITY_CACHE
+    if cached is not None and cached[0] == stamp:
+        return {
+            "root": cached[1]["root"],
+            "files": dict(cached[1]["files"]),
+            "fingerprint": cached[1]["fingerprint"],
+        }
+    assets = {name: sha256(root / name) for name, _ in stamp[1]}
+    result = {
         "root": str(root),
         "files": assets,
         "fingerprint": hashlib.sha256(
             json.dumps(assets, sort_keys=True).encode()
         ).hexdigest(),
     }
+    if _backend_stat_stamp(root) == stamp[1]:
+        with _BACKEND_CACHE_LOCK:
+            _BACKEND_IDENTITY_CACHE = (stamp, {
+                "root": result["root"],
+                "files": dict(assets),
+                "fingerprint": result["fingerprint"],
+            })
+    return result
 
 
-def _detection_environment(source):
+def _env_for_pixels(pixel_count, *, overlap_models=True):
     from .workflow_performance import hardware_info, system_memory_pressure
 
     env = os.environ.copy()
@@ -60,18 +87,43 @@ def _detection_environment(source):
         return env
     if system_memory_pressure() != "normal" or (hardware["total_memory_bytes"] or 0) < 16 * 1024**3:
         return env
-    with tifffile.TiffFile(source) as tif:
-        page = tif.pages[0]
-        # PURE Neg also uses 64 MP as the boundary for its large-scan memory path.
-        if page.imagewidth * page.imagelength <= 64_000_000:
-            env.setdefault("PURENEG_TIFF_WORKERS", str(min(4, int(threads))))
+    # PURE Neg also uses 64 MP as the boundary for its large-scan memory path.
+    if pixel_count <= 64_000_000:
+        env.setdefault("PURENEG_TIFF_WORKERS", str(min(4, int(threads))))
+        if overlap_models:
             env.setdefault("PURENEG_OVERLAP_MODELS", "1")
     return env
+
+
+def _detection_environment(source):
+    with tifffile.TiffFile(source) as tif:
+        page = tif.pages[0]
+        pixel_count = page.imagewidth * page.imagelength
+    return _env_for_pixels(pixel_count, overlap_models=True)
+
+
+def _command_environment(command, flags):
+    if command not in ("redetect", "preview", "confirm"):
+        return None
+    review_path = flags.get("review")
+    if not review_path:
+        return None
+    try:
+        doc = json.loads(Path(review_path).read_text())
+        width = int(doc.get("width") or 0)
+        height = int(doc.get("height") or 0)
+        if width > 0 and height > 0:
+            return _env_for_pixels(width * height, overlap_models=(command == "redetect"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
 
 
 def run_cli(root, work_root, command, flags, on_progress=lambda event: None, *, environment=None):
     root, work_root = Path(root).resolve(), Path(work_root).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
+    if environment is None:
+        environment = _command_environment(command, flags)
     argv = [
         str(root / "runtime/node"),
         str(root / "src/cli.cjs"),
@@ -140,7 +192,7 @@ def _bind_source(record):
 
 
 @contextmanager
-def _repair_rows(path, file_size):
+def _repair_rows(path, file_size, *, digest_out=None):
     with path.open("rb") as stream, tifffile.TiffFile(stream) as tif:
         layout = contiguous_rgb_layout(tif, file_size)
         if layout is None:
@@ -177,16 +229,41 @@ def _repair_rows(path, file_size):
 
         shape, icc, offset, dtype = layout
         row_bytes = shape[1] * shape[2] * dtype.itemsize
-        stream.seek(offset)
+        hasher = hashlib.sha256() if digest_out is not None else None
+        bytes_read = 0
+        expected_pixel_bytes = shape[0] * row_bytes
+        if hasher is not None:
+            stream.seek(0)
+            remaining = offset
+            while remaining > 0:
+                chunk = stream.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise ValueError("除尘 TIFF 头部不完整")
+                hasher.update(chunk)
+                remaining -= len(chunk)
+        else:
+            stream.seek(offset)
 
         def read(rows):
+            nonlocal bytes_read
             size = (rows.stop - rows.start) * row_bytes
             packed = stream.read(size)
             if len(packed) != size:
                 raise ValueError("除尘 TIFF 的像素区不完整")
+            if hasher is not None:
+                hasher.update(packed)
+                bytes_read += size
             return np.frombuffer(packed, dtype=dtype).reshape(-1, *shape[1:])
 
         yield shape, icc, read
+        if hasher is not None and bytes_read == expected_pixel_bytes:
+            while True:
+                tail = stream.read(1 << 20)
+                if not tail:
+                    break
+                hasher.update(tail)
+            if stream.tell() == file_size:
+                digest_out.append(hasher.hexdigest())
 
 
 def verify_repair(source, cleaned, mask, *, source_identity=None):
@@ -196,11 +273,14 @@ def verify_repair(source, cleaned, mask, *, source_identity=None):
     before = tuple(map(file_identity, paths))
     if before[0] != source_identity:
         raise ValueError("审核源 TIFF 在除尘期间改变")
-    coverage = tifffile.imread(mask)
+    mask_bytes = paths[2].read_bytes()
+    mask_sha = hashlib.sha256(mask_bytes).hexdigest()
+    coverage = tifffile.imread(io.BytesIO(mask_bytes))
     if coverage.ndim == 3 and coverage.shape[2] == 1:
         coverage = coverage[..., 0]
+    cleaned_digest = []
     with (_repair_rows(paths[0], before[0][2]) as (shape, original_icc, original),
-          _repair_rows(paths[1], before[1][2]) as (actual_shape, actual_icc, actual)):
+          _repair_rows(paths[1], before[1][2], digest_out=cleaned_digest) as (actual_shape, actual_icc, actual)):
         if (actual_shape != shape or min(shape[:2]) <= 0 or actual_icc != original_icc
                 or coverage.shape != shape[:2] or coverage.dtype != np.uint8):
             raise ValueError("除尘结果尺寸、RGB16、ICC 或蒙版不匹配")
@@ -218,7 +298,7 @@ def verify_repair(source, cleaned, mask, *, source_identity=None):
             outside += int(np.count_nonzero(changed & (mask_band == 0)))
         if outside:
             raise ValueError(f"除尘蒙版外有 {outside} 像素变化，结果未通过")
-    cleaned_sha, mask_sha = sha256(paths[1]), sha256(paths[2])
+    cleaned_sha = cleaned_digest[0] if cleaned_digest else sha256(paths[1])
     if tuple(map(file_identity, paths)) != before:
         raise ValueError("除尘 TIFF 或蒙版在核验期间改变")
     return {

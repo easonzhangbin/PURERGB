@@ -19,7 +19,7 @@ from PIL import Image
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColorSpace, QImage, QTransform
 
-from .preview_data import verified_pixels
+from .preview_data import verified_display_samples, verified_pixels
 from .preview_fit_transport import FIT_TRANSPORT, read_fit_record
 from .workflow_display import named_reference_profile, profile_description
 from .workflow_color_parallel import transform_packed_rgb, transform_rgb_image
@@ -404,16 +404,27 @@ class DisplayImageCache:
             # A newly published temporary TIFF can acquire filesystem metadata
             # while being read. Retry its FULL hash/decode, never trust a changed
             # identity or merely ignore ctime. Content changes still fail SHA.
+            streamed_grid = False
+            streamed_scopes = None
             if source is None:
                 with self._lock:
                     self._verifications += 1
-                read_pixels = read_fit_record if fit_record else verified_pixels
-                pixels, source_icc = read_pixels({**record, "path": str(path)})
+                if not fit_record and source_step > 1:
+                    pixels, source_icc, streamed_scopes = verified_display_samples(
+                        {**record, "path": str(path)},
+                        source_step,
+                        include_scopes=include_scopes,
+                        scope_orientation=scope_orientation,
+                    )
+                    streamed_grid = True
+                else:
+                    read_pixels = read_fit_record if fit_record else verified_pixels
+                    pixels, source_icc = read_pixels({**record, "path": str(path)})
             else:
                 pixels, source_icc = source.pixels, source.icc
             after_read = _file_identity(path)
             if after_read == identity:
-                scopes = source.scope_data if source is not None else None
+                scopes = streamed_scopes if streamed_grid else (source.scope_data if source is not None else None)
                 if fit_record and cached_image is None:
                     with self._lock:
                         entry = self._entries.get(key)
@@ -430,7 +441,7 @@ class DisplayImageCache:
                             )
                 if include_scopes and scopes is None:
                     scopes = _scope_data(pixels, scope_orientation)
-                grid = pixels if source is not None else pixels[::source_step, ::source_step]
+                grid = pixels if (source is not None or streamed_grid) else pixels[::source_step, ::source_step]
                 if cached_image is not None:
                     image = cached_image
                 elif fit_record and (full or max(grid.shape[:2]) <= max_edge):

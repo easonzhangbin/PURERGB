@@ -7,10 +7,11 @@ the result records that ambiguity and remains an explicit user-selected mode.
 """
 
 from copy import deepcopy
+import math
 
 import cv2
 import numpy as np
-from .immutable_source_v44 import source_digest
+from .immutable_source_v44 import certificate_for, source_digest
 
 from .metering_regions import _rectangle
 
@@ -31,6 +32,68 @@ POLICY = dict(
     minimum_band_span=0.55,
     maximum_band_depth=0.12,
 )
+
+
+_LOG_FLOOR = 1e-6
+_LOG_FLOOR_F64 = np.float64(_LOG_FLOOR)
+_LOG_FLOOR_F32_LE = np.float32(_LOG_FLOOR)
+
+
+def _cell_density_stats(pixels, *, check_finite=True):
+    """Exact channel medians and [0.1, 0.9] mean-density spread without per-pixel log10.
+
+    Since -log10(max(x, 1e-6)) is strictly decreasing in x and
+    mean(-log10(r), -log10(g), -log10(b)) = -log10(r*g*b) / 3 is strictly
+    decreasing in r*g*b, order statistics on raw channels and their float64
+    clamped product match per-pixel float64 log10 to machine epsilon.
+    """
+    if check_finite and not np.isfinite(pixels).all():
+        raise ValueError("Nonfinite source before adaptive density measurement")
+    r = np.array(pixels[..., 0], order="C").ravel()
+    g = np.array(pixels[..., 1], order="C").ravel()
+    b = np.array(pixels[..., 2], order="C").ravel()
+    n = r.size
+    if pixels.dtype == np.float32:
+        prod = np.where(r > _LOG_FLOOR_F32_LE, r, _LOG_FLOOR_F64)
+        prod *= np.where(g > _LOG_FLOOR_F32_LE, g, _LOG_FLOOR_F64)
+        prod *= np.where(b > _LOG_FLOOR_F32_LE, b, _LOG_FLOOR_F64)
+    else:
+        prod = np.maximum(r, _LOG_FLOOR_F64)
+        prod *= np.maximum(g, _LOG_FLOOR_F64)
+        prod *= np.maximum(b, _LOG_FLOOR_F64)
+    mid = n // 2
+    med = np.empty(3, np.float64)
+    if n & 1:
+        for channel, values in enumerate((r, g, b)):
+            values.partition(mid)
+            v = float(values[mid])
+            med[channel] = -math.log10(v if v > _LOG_FLOOR else _LOG_FLOOR)
+    else:
+        pair = (mid - 1, mid)
+        for channel, values in enumerate((r, g, b)):
+            values.partition(pair)
+            a, b_val = float(values[mid - 1]), float(values[mid])
+            med[channel] = -0.5 * (
+                math.log10(a if a > _LOG_FLOOR else _LOG_FLOOR)
+                + math.log10(b_val if b_val > _LOG_FLOOR else _LOG_FLOOR)
+            )
+    pos1 = (n - 1) * 0.1
+    lo1 = int(math.floor(pos1))
+    hi1 = min(lo1 + 1, n - 1)
+    t1 = pos1 - lo1
+    pos9 = (n - 1) * 0.9
+    lo9 = int(math.floor(pos9))
+    hi9 = min(lo9 + 1, n - 1)
+    t9 = pos9 - lo9
+    indices = sorted({n - 1 - lo1, n - 1 - hi1, n - 1 - lo9, n - 1 - hi9})
+    prod.partition(indices)
+    d1_lo = -math.log10(float(prod[n - 1 - lo1])) / 3.0
+    d1_hi = -math.log10(float(prod[n - 1 - hi1])) / 3.0
+    q1 = d1_lo + (d1_hi - d1_lo) * t1
+    d9_lo = -math.log10(float(prod[n - 1 - lo9])) / 3.0
+    d9_hi = -math.log10(float(prod[n - 1 - hi9])) / 3.0
+    q9 = d9_lo + (d9_hi - d9_lo) * t9
+    return med, q9 - q1
 
 
 def _annular_median(ring):
@@ -78,37 +141,29 @@ def detect_adaptive_edge(source, roi, document):
         _rectangle(box, source.shape, "Protected ROI")
     from .parallel_meter_cells_v44 import parallel_rows
 
+    check_finite = certificate_for(source) is None
+    protected_rois = document["protected_rois"]
+
     def measure_row(y):
         row_med = np.empty((cols, 3), np.float64)
         row_spread = np.empty(cols, np.float64)
         row_protected = np.zeros(cols, bool)
+        y0_cell, y1_cell = ys[y], ys[y + 1]
         for x in range(cols):
-            pixels = source[ys[y] : ys[y + 1], xs[x] : xs[x + 1]]
-            if not np.isfinite(pixels).all():
-                raise ValueError("Nonfinite source before adaptive density measurement")
-            density = -np.log10(np.maximum(pixels.astype(np.float64), 1e-6))
-            row_med[x] = np.median(density, axis=(0, 1))
-            row_spread[x] = np.ptp(np.quantile(density.mean(axis=2), [0.1, 0.9]))
-            row_protected[x] = any(
-                xs[x] < c and xs[x + 1] > a and ys[y] < d and ys[y + 1] > b
-                for a, b, c, d in document["protected_rois"]
-            )
+            pixels = source[y0_cell:y1_cell, xs[x] : xs[x + 1]]
+            row_med[x], row_spread[x] = _cell_density_stats(pixels, check_finite=check_finite)
+            if protected_rois:
+                row_protected[x] = any(
+                    xs[x] < c and xs[x + 1] > a and y0_cell < d and y1_cell > b
+                    for a, b, c, d in protected_rois
+                )
         return row_med, row_spread, row_protected
 
     measured = parallel_rows(source, rows, measure_row)
     if measured is None:
         for y in range(rows):
-            for x in range(cols):
-                pixels = source[ys[y] : ys[y + 1], xs[x] : xs[x + 1]]
-                if not np.isfinite(pixels).all():
-                    raise ValueError("Nonfinite source before adaptive density measurement")
-                density = -np.log10(np.maximum(pixels.astype(np.float64), 1e-6))
-                med[y, x] = np.median(density, axis=(0, 1))
-                spread[y, x] = np.ptp(np.quantile(density.mean(axis=2), [0.1, 0.9]))
-                protected[y, x] = any(
-                    xs[x] < c and xs[x + 1] > a and ys[y] < d and ys[y + 1] > b
-                    for a, b, c, d in document["protected_rois"]
-                )
+            row_med, row_spread, row_protected = measure_row(y)
+            med[y], spread[y], protected[y] = row_med, row_spread, row_protected
     else:
         for y, (row_med, row_spread, row_protected) in enumerate(measured):
             med[y], spread[y], protected[y] = row_med, row_spread, row_protected

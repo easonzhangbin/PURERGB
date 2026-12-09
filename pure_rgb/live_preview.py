@@ -94,7 +94,16 @@ class LivePreview(QObject):
                 # minutes. Initial RAW preparation gets its own longer grace.
                 warm = (self.cache_report.get("retained_source_bytes", 0) > 0
                         and self.cached_source_context == self._source_context(self.active))
-                timer.start(2500 if warm else 20000)
+                # Alternate engines (Nikon CMS / FlexColor) and full/viewport
+                # renders legitimately take >2.5s on 96MP; avoid SIGKILL
+                # avalanches that wipe the resident RAW and density caches.
+                heavy_warm = (
+                    self.active.get("mode") != "native"
+                    or bool(self.active.get("full_resolution"))
+                    or "viewport" in self.active
+                )
+                grace = (12000 if heavy_warm else 2500) if warm else 20000
+                timer.start(grace)
             process.write((json.dumps(packet) + "\n").encode())
             if sys.platform == "darwin" and "interactive_edge" in active and process.bytesToWrite():
                 process.waitForBytesWritten(0)
@@ -149,6 +158,26 @@ class LivePreview(QObject):
         if self.cached_source_context != self._source_context(request):
             self.submit({**request, "warm_source": True})
 
+    def prepare_runtime(self):
+        """Start the preview interpreter without selecting any photo or reading RAW."""
+        if self.process is not None or self.stopping or self.restarting:
+            return
+        self.buffer, self.errors = b"", ""
+        self.cache_report = {}
+        self.cached_source_context = None
+        self.process = QProcess(self)
+        if self.performance is not None:
+            from .workflow_performance import qprocess_environment
+
+            self.process.setProcessEnvironment(qprocess_environment(self.performance))
+        self.process.setWorkingDirectory(str(ROOT))
+        self.process.started.connect(self.pump)
+        self.process.readyReadStandardOutput.connect(self.read)
+        self.process.readyReadStandardError.connect(self.read_error)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.process_error)
+        self.process.start(sys.executable, ["-m", "pure_rgb.live_worker"])
+
     def pump(self, gate_checked=False):
         if self.active or not self.pending or self.stopping or self.restarting:
             return
@@ -177,23 +206,7 @@ class LivePreview(QObject):
                 self._gate_waiting = True
                 return
         if self.process is None:
-            self.buffer, self.errors = b"", ""
-            self.cache_report = {}
-            self.cached_source_context = None
-            self.process = QProcess(self)
-            if self.performance is not None:
-                from .workflow_performance import qprocess_environment
-
-                self.process.setProcessEnvironment(
-                    qprocess_environment(self.performance)
-                )
-            self.process.setWorkingDirectory(str(ROOT))
-            self.process.started.connect(self.pump)
-            self.process.readyReadStandardOutput.connect(self.read)
-            self.process.readyReadStandardError.connect(self.read_error)
-            self.process.finished.connect(self.finished)
-            self.process.errorOccurred.connect(self.process_error)
-            self.process.start(sys.executable, ["-m", "pure_rgb.live_worker"])
+            self.prepare_runtime()
             return
         if self.process.state() != QProcess.ProcessState.Running:
             return
@@ -241,7 +254,7 @@ class LivePreview(QObject):
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart and self.process is not None:
             process = self.process
-            warming = self.pending and self.pending.get("warm_source")
+            warming = self.pending is None or self.pending.get("warm_source")
             self.process, self.active, self.pending = None, None, None
             process.deleteLater()
             if not warming:

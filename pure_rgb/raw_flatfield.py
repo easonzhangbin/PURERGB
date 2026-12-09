@@ -180,17 +180,64 @@ def apply_standard_flatfield(
     if not _finite(oriented_gain, positive=True):
         raise ValueError("Gain must remain finite positive float32")
     resize = oriented_gain.shape != full_shape
-    full_gain = (
-        negpy_core.resize_linear(oriented_gain, (full_shape[1], full_shape[0]))
-        if resize
-        else oriented_gain
+    gh, gw, _ = oriented_gain.shape
+    full_h, full_w = full_shape[0], full_shape[1]
+    stream_rows = (
+        resize
+        and full_h > gh
+        and not (full_w * 2 == gw and full_h * 2 == gh)
     )
-    if not _finite(full_gain, positive=True):
-        raise ValueError("Full-canvas resized gain must remain finite and positive")
-    selected = np.ascontiguousarray(full_gain[y0:y1, x0:x1], dtype=np.float32)
-    if selected.shape != image.shape:
-        raise ValueError("Selected full-canvas gain does not match the merged window")
-    result = negpy_core.multiply(image, selected)
+    if stream_rows:
+        # Exact separable row-then-column match to negpy_core.resize_linear:
+        # resize only the small gain horizontally (~24 MiB on 96MP), crop to
+        # [x0:x1], then blend vertical bands of 256 rows and multiply directly
+        # into the output array instead of allocating 2.3 GiB of full-canvas gain.
+        horiz = (
+            negpy_core.resize_linear(oriented_gain, (full_w, gh))
+            if gw != full_w
+            else oriented_gain
+        )
+        horiz_x = np.ascontiguousarray(horiz[:, x0:x1], dtype=np.float32)
+        if not _finite(horiz_x, positive=True):
+            raise ValueError("Full-canvas resized gain must remain finite and positive")
+        inv = float(full_h) / float(gh)
+        scale = 1.0 / inv
+        ds = np.arange(y0, y1, dtype=np.float64)
+        f = ((ds + 0.5) * scale - 0.5).astype(np.float32)
+        s = np.floor(f).astype(np.int64)
+        fy = f - s.astype(np.float32)
+        r0 = np.clip(s, 0, gh - 1).astype(np.intp)
+        r1 = np.clip(s + 1, 0, gh - 1).astype(np.intp)
+        w0 = (np.float32(1.0) - fy)[:, None, None]
+        w1 = fy[:, None, None]
+        out_h = y1 - y0
+        result = np.empty_like(image)
+        band_rows = max(1, min(256, 4_194_304 // max(1, x1 - x0)))
+        gain_band_bytes = 0
+        for start in range(0, out_h, band_rows):
+            stop = min(start + band_rows, out_h)
+            band_gain = horiz_x[r0[start:stop]] * w0[start:stop] + horiz_x[r1[start:stop]] * w1[start:stop]
+            if not _finite(band_gain, positive=True):
+                raise ValueError("Full-canvas resized gain must remain finite and positive")
+            gain_band_bytes = max(gain_band_bytes, band_gain.nbytes)
+            with np.errstate(over="ignore", invalid="ignore"):
+                np.multiply(image[start:stop], band_gain, out=result[start:stop])
+        full_gain_bytes = horiz.nbytes + gain_band_bytes
+        selected_bytes = horiz_x.nbytes + gain_band_bytes
+    else:
+        full_gain = (
+            negpy_core.resize_linear(oriented_gain, (full_w, full_h))
+            if resize
+            else oriented_gain
+        )
+        if not _finite(full_gain, positive=True):
+            raise ValueError("Full-canvas resized gain must remain finite and positive")
+        selected = np.ascontiguousarray(full_gain[y0:y1, x0:x1], dtype=np.float32)
+        if selected.shape != image.shape:
+            raise ValueError("Selected full-canvas gain does not match the merged window")
+        result = negpy_core.multiply(image, selected)
+        full_gain_bytes = full_gain.nbytes
+        selected_bytes = selected.nbytes
     if not _finite(result):
         raise ValueError("Flat-field multiplication produced nonfinite samples")
     return result, {
@@ -205,11 +252,15 @@ def apply_standard_flatfield(
         "gain_original_shape": list(gain.shape),
         "gain_oriented_shape": list(oriented_gain.shape),
         "gain_resize_full_canvas": resize,
-        "gain_full_canvas_bytes": full_gain.nbytes,
-        "gain_window_bytes": selected.nbytes,
+        "gain_full_canvas_bytes": full_gain_bytes,
+        "gain_window_bytes": selected_bytes,
         "order": "gain EXIF orientation -> resize to full oriented visible canvas -> effective common-valid window -> multiply merged image",
         "gain_stretched_directly_to_cropped_image": False,
         "gain_resized_after_window_selection": False,
         "clipping_or_renormalization_applied": False,
-        "memory_limitation": "May hold a full-resolution RGB gain, contiguous selected gain and output; bounded-memory remapping is not implemented",
+        "memory_limitation": (
+            "Bounded row-band separable gain remapping active"
+            if stream_rows
+            else "May hold a full-resolution RGB gain, contiguous selected gain and output"
+        ),
     }

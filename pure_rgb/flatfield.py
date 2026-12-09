@@ -37,8 +37,345 @@ FILE_FILTER = (
     + " ".join(f"*{s} *{s.upper()}" for s in RAW_EXTENSIONS)
     + " *.npz *.NPZ);;增益 NPZ (*.npz *.NPZ)"
 )
+FLATFIELD_STRENGTH_MIN = 0.0
+FLATFIELD_STRENGTH_MAX = 4.0
+FLATFIELD_EDGE_BOOST_MIN = 0.0
+FLATFIELD_EDGE_BOOST_MAX = 3.0
+FLATFIELD_BORDER_FLATTEN_MIN = 0.0
+FLATFIELD_BORDER_FLATTEN_MAX = 1.0
+_UNEVEN_WARN_THRESHOLD = 0.12
+_UNEVEN_REJECT_THRESHOLD = 0.25
 _render_gain_files = {}
 _render_gain_lock = Lock()
+
+
+def validate_flatfield_strength(value, name="平场强度"):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not FLATFIELD_STRENGTH_MIN <= value <= FLATFIELD_STRENGTH_MAX
+    ):
+        raise ValueError(f"{name}需为 0..4 的数")
+    return float(value)
+
+
+def validate_flatfield_edge_boost(value, name="平场边缘补强"):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not FLATFIELD_EDGE_BOOST_MIN <= value <= FLATFIELD_EDGE_BOOST_MAX
+    ):
+        raise ValueError(f"{name}需为 0..3 的数")
+    return float(value)
+
+
+def validate_flatfield_border_flatten(value, name="片基残差拉平"):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not FLATFIELD_BORDER_FLATTEN_MIN <= value <= FLATFIELD_BORDER_FLATTEN_MAX
+    ):
+        raise ValueError(f"{name}需为 0..1 的数")
+    return float(value)
+
+
+def apply_strength_curve(
+    gain,
+    strength,
+    *,
+    color_strength=None,
+    edge_boost=0.0,
+    edge_h=0.0,
+    edge_v=0.0,
+):
+    """Apply luminance, color-shading, and directional outer-edge boost curves.
+
+    0..100% linearly blends from identity (1.0) to NegPy's gain; 100..400%
+    scales exposure correction in stops via power(gain, strength) in float64.
+    When color_strength differs from strength (or any edge boost > 0), gain is
+    factored into geometric luminance gain (g_R * g_G * g_B)**(1/3) and
+    unit-determinant chromaticity ratio gain / luma, allowing independent
+    horizontal (left/right) and vertical (top/bottom) outer film-base border
+    compensation without disturbing center exposure or amplifying color shifts.
+    """
+    luma_s = validate_flatfield_strength(strength, "平场强度")
+    chroma_s = (
+        luma_s if color_strength is None
+        else validate_flatfield_strength(color_strength, "平场色彩强度")
+    )
+    edge_b = validate_flatfield_edge_boost(edge_boost, "平场边缘补强")
+    edge_x = validate_flatfield_edge_boost(edge_h, "平场左右补强")
+    edge_y = validate_flatfield_edge_boost(edge_v, "平场上下补强")
+    has_edge = edge_b > 0.0 or edge_x > 0.0 or edge_y > 0.0
+    if luma_s == 1.0 and chroma_s == 1.0 and not has_edge:
+        return gain, "linear-blend", 1.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        if chroma_s == luma_s and not has_edge:
+            if luma_s < 1.0:
+                effective = 1.0 + luma_s * (gain - 1.0)
+                curve = "linear-blend"
+            else:
+                effective = np.power(np.asarray(gain, dtype=np.float64), luma_s).astype(np.float32)
+                curve = "exposure-stops-v1"
+        else:
+            g64 = np.asarray(gain, dtype=np.float64)
+            luma = np.cbrt(g64[..., 0] * g64[..., 1] * g64[..., 2])[..., None]
+            chroma = g64 / luma
+            luma_eff = (
+                1.0 + luma_s * (luma - 1.0) if luma_s < 1.0 else np.power(luma, luma_s)
+            )
+            if has_edge:
+                h, w = g64.shape[:2]
+                yy = np.linspace(-1.0, 1.0, h, dtype=np.float64)[:, None]
+                xx = np.linspace(-1.0, 1.0, w, dtype=np.float64)[None, :]
+                weight = np.zeros((h, w), dtype=np.float64)
+                if edge_b > 0.0:
+                    r_norm = np.sqrt((xx * xx + yy * yy) * 0.5)
+                    weight += edge_b * (np.clip((r_norm - 0.28) / 0.72, 0.0, 1.0) ** 2.0)
+                if edge_x > 0.0:
+                    wx = np.clip((np.abs(xx) - 0.30) / 0.70, 0.0, 1.0) ** 2.2
+                    weight += edge_x * wx
+                if edge_y > 0.0:
+                    wy = np.clip((np.abs(yy) - 0.30) / 0.70, 0.0, 1.0) ** 2.2
+                    weight += edge_y * wy
+                weight = weight[..., None]
+                luma_eff = (
+                    luma_eff
+                    * np.power(np.maximum(luma, 1.0), weight)
+                    * np.exp(0.32 * weight)
+                )
+            chroma_eff = (
+                1.0 + chroma_s * (chroma - 1.0) if chroma_s < 1.0 else np.power(chroma, chroma_s)
+            )
+            effective = (luma_eff * chroma_eff).astype(np.float32)
+            curve = "edge-boost-v1" if has_edge else "split-luma-chroma-v1"
+    if not np.isfinite(effective).all() or np.any(effective <= 0):
+        raise ValueError("此参考在指定强度下无法生成有限的正增益")
+    return effective, curve, chroma_s
+
+
+def _fit_border_base_grid(linear_rgb, strength=1.0):
+    """Fit a compact (gh, gw, 3) float32 gain grid from 4-side film-base strips.
+
+    Scans inward past opaque film-holder masks on all four sides (left, right,
+    top, bottom) so left/right film-base strips receive equal statistical weight
+    to top/bottom sprocket strips, cleanly correcting asymmetric tilt and
+    independent horizontal/vertical border falloff.
+    """
+    strength = validate_flatfield_border_flatten(strength, "片基残差拉平")
+    if strength <= 0.0:
+        return None
+    img = np.asarray(linear_rgb, dtype=np.float32)
+    if img.ndim != 3 or img.shape[2] != 3 or min(img.shape[:2]) < 32:
+        return None
+    h, w = img.shape[:2]
+    stride = max(1, max(h, w) // 256)
+    small = np.maximum(img[::stride, ::stride], 1e-6)
+    sh, sw = small.shape[:2]
+    if sh < 28 or sw < 32:
+        return None
+
+    small_luma = np.cbrt(small[..., 0] * small[..., 1] * small[..., 2])
+    p90 = float(np.percentile(small_luma, 90))
+    if not math.isfinite(p90) or p90 <= 1e-5:
+        return None
+    holder_thresh = 0.14 * p90
+
+    # Sample balanced strips along all 4 sides, stepping inward past any opaque
+    # holder border (up to 20% of width/height) to hit the actual film-base edge.
+    pts_x, pts_y, pts_rgb, pts_side = [], [], [], []
+    max_x_scan = max(2, int(sw * 0.20))
+    max_y_scan = max(2, int(sh * 0.20))
+    strip_w = max(2, int(sw * 0.035))
+    strip_h = max(2, int(sh * 0.04))
+
+    # Top & bottom strips (16 horizontal bands each).
+    xs = np.linspace(0, sw, 17, dtype=int)
+    for ix in range(16):
+        x0, x1 = xs[ix], xs[ix + 1]
+        if x1 <= x0:
+            continue
+        cx = (x0 + x1) / (2.0 * sw) * 2.0 - 1.0
+        # Top: scan downward from y=0.
+        col_top = small_luma[:max_y_scan, x0:x1].mean(axis=1)
+        valid_top = np.flatnonzero(col_top >= holder_thresh)
+        if valid_top.size:
+            y0 = int(valid_top[0])
+            y1 = min(sh, y0 + strip_h)
+            tile = small[y0:y1, x0:x1]
+            if tile.size:
+                pts_x.append(cx)
+                pts_y.append((y0 + y1) / (2.0 * sh) * 2.0 - 1.0)
+                pts_rgb.append(np.quantile(tile.reshape(-1, 3), 0.75, axis=0))
+                pts_side.append(0)
+        # Bottom: scan upward from y=sh-1.
+        col_bot = small_luma[sh - max_y_scan:sh, x0:x1].mean(axis=1)
+        valid_bot = np.flatnonzero(col_bot >= holder_thresh)
+        if valid_bot.size:
+            y1 = sh - max_y_scan + int(valid_bot[-1]) + 1
+            y0 = max(0, y1 - strip_h)
+            tile = small[y0:y1, x0:x1]
+            if tile.size:
+                pts_x.append(cx)
+                pts_y.append((y0 + y1) / (2.0 * sh) * 2.0 - 1.0)
+                pts_rgb.append(np.quantile(tile.reshape(-1, 3), 0.75, axis=0))
+                pts_side.append(1)
+
+    # Left & right strips (14 vertical bands each).
+    ys = np.linspace(0, sh, 15, dtype=int)
+    for iy in range(14):
+        y0, y1 = ys[iy], ys[iy + 1]
+        if y1 <= y0:
+            continue
+        cy = (y0 + y1) / (2.0 * sh) * 2.0 - 1.0
+        # Left: scan rightward from x=0 past any opaque holder mask.
+        row_left = small_luma[y0:y1, :max_x_scan].mean(axis=0)
+        valid_left = np.flatnonzero(row_left >= holder_thresh)
+        if valid_left.size:
+            x0 = int(valid_left[0])
+            x1 = min(sw, x0 + strip_w)
+            tile = small[y0:y1, x0:x1]
+            if tile.size:
+                pts_x.append((x0 + x1) / (2.0 * sw) * 2.0 - 1.0)
+                pts_y.append(cy)
+                pts_rgb.append(np.quantile(tile.reshape(-1, 3), 0.75, axis=0))
+                pts_side.append(2)
+        # Right: scan leftward from x=sw-1 past any opaque holder mask.
+        row_right = small_luma[y0:y1, sw - max_x_scan:sw].mean(axis=0)
+        valid_right = np.flatnonzero(row_right >= holder_thresh)
+        if valid_right.size:
+            x1 = sw - max_x_scan + int(valid_right[-1]) + 1
+            x0 = max(0, x1 - strip_w)
+            tile = small[y0:y1, x0:x1]
+            if tile.size:
+                pts_x.append((x0 + x1) / (2.0 * sw) * 2.0 - 1.0)
+                pts_y.append(cy)
+                pts_rgb.append(np.quantile(tile.reshape(-1, 3), 0.75, axis=0))
+                pts_side.append(3)
+
+    if len(pts_rgb) < 8:
+        return None
+
+    px = np.asarray(pts_x, dtype=np.float64)
+    py = np.asarray(pts_y, dtype=np.float64)
+    sides = np.asarray(pts_side, dtype=np.int32)
+    rgb = np.maximum(np.asarray(pts_rgb, dtype=np.float64), 1e-6)
+    luma = np.cbrt(rgb[:, 0] * rgb[:, 1] * rgb[:, 2])
+    base_luma = float(np.percentile(luma, 75))
+    log_rb = np.log(rgb[:, 0] / rgb[:, 2])
+    bright_mask = (luma >= 0.50 * base_luma) & (luma <= 1.45 * base_luma)
+    if int(np.count_nonzero(bright_mask)) < 6:
+        bright_mask = np.ones_like(luma, dtype=bool)
+    base_rb = float(np.median(log_rb[bright_mask]))
+
+    # Keep only genuine unexposed film-base strips (exclude dark exposed image & neutral white holes).
+    valid = (
+        (luma >= 0.30 * base_luma)
+        & (luma <= 1.40 * base_luma)
+        & (np.abs(log_rb - base_rb) <= 0.45)
+    )
+    if int(np.count_nonzero(valid)) < 8:
+        return None
+
+    vx, vy, vsides = px[valid], py[valid], sides[valid]
+    log_rgb = np.log(rgb[valid])
+    # Equalize total weight across the 4 sides so left/right borders aren't drowned out by top/bottom.
+    side_weight = np.ones_like(vx)
+    for s in range(4):
+        cnt = int(np.count_nonzero(vsides == s))
+        if cnt > 0:
+            side_weight[vsides == s] = 1.0 / cnt
+
+    # Regularized 2D quadratic basis [1, x, y, x^2, x*y, y^2] via 3-step Huber IRLS.
+    design = np.column_stack([np.ones_like(vx), vx, vy, vx * vx, vx * vy, vy * vy])
+    ridge = np.diag([0.0, 1.5e-3, 1.5e-3, 8e-3, 1e-2, 8e-3])
+    coeffs = np.zeros((3, 6), dtype=np.float64)
+    for ch in range(3):
+        z = log_rgb[:, ch]
+        weights = side_weight.copy()
+        c = np.zeros(6, dtype=np.float64)
+        for _ in range(3):
+            wd = design * weights[:, None]
+            lhs = wd.T @ design + ridge
+            rhs = wd.T @ z
+            try:
+                c = np.linalg.solve(lhs, rhs)
+            except np.linalg.LinAlgError:
+                return None
+            resid = np.abs(z - design @ c)
+            scale = max(float(np.median(resid)) * 1.4826, 0.025)
+            huber = np.where(resid <= 1.5 * scale, 1.0, (1.5 * scale) / np.maximum(resid, 1e-6))
+            weights = side_weight * huber
+        coeffs[ch] = c
+
+    gh, gw = min(h, 96), min(w, 128)
+    gy = np.linspace(-1.0, 1.0, gh, dtype=np.float64)[:, None]
+    gx = np.linspace(-1.0, 1.0, gw, dtype=np.float64)[None, :]
+    gx2, gy2, gxy = gx * gx, gy * gy, gx * gy
+
+    delta_grid = np.empty((gh, gw, 3), dtype=np.float64)
+    for ch in range(3):
+        c = coeffs[ch]
+        delta_grid[..., ch] = -(c[1] * gx + c[2] * gy + c[3] * gx2 + c[4] * gxy + c[5] * gy2)
+
+    delta_luma = delta_grid.mean(axis=2, keepdims=True)
+    delta_chroma = delta_grid - delta_luma
+    delta_grid = np.clip(delta_luma + 0.70 * delta_chroma, -0.15, 0.95) * strength
+    return np.exp(delta_grid).astype(np.float32)
+
+
+def compute_border_base_gain(linear_rgb, strength=1.0):
+    """Return full-resolution (H, W, 3) float32 gain map for border film-base flattening."""
+    gain_grid = _fit_border_base_grid(linear_rgb, strength=strength)
+    if gain_grid is None:
+        return None
+    h, w = linear_rgb.shape[:2]
+    gh, gw = gain_grid.shape[:2]
+    if gh == h and gw == w:
+        return gain_grid
+    yi = np.linspace(0.0, gh - 1.0, h, dtype=np.float32)
+    xi = np.linspace(0.0, gw - 1.0, w, dtype=np.float32)
+    y0 = np.floor(yi).astype(np.int32)
+    y1 = np.minimum(y0 + 1, gh - 1)
+    wy = (yi - y0)[:, None, None]
+    x0 = np.floor(xi).astype(np.int32)
+    x1 = np.minimum(x0 + 1, gw - 1)
+    wx = (xi - x0)[None, :, None]
+    vert = gain_grid[y0] * (1.0 - wy) + gain_grid[y1] * wy
+    return np.ascontiguousarray(vert[:, x0] * (1.0 - wx) + vert[:, x1] * wx, dtype=np.float32)
+
+
+def apply_border_base_flatten(linear_rgb, strength=1.0):
+    """Apply smooth 4-side film-base residual flattening in low-RAM horizontal strips."""
+    gain_grid = _fit_border_base_grid(linear_rgb, strength=strength)
+    if gain_grid is None:
+        return linear_rgb
+    src = np.asarray(linear_rgb, dtype=np.float32)
+    h, w = src.shape[:2]
+    gh, gw = gain_grid.shape[:2]
+    if gh == h and gw == w:
+        return np.ascontiguousarray(src * gain_grid, dtype=np.float32)
+    out = np.empty_like(src, dtype=np.float32)
+    yi = np.linspace(0.0, gh - 1.0, h, dtype=np.float32)
+    xi = np.linspace(0.0, gw - 1.0, w, dtype=np.float32)
+    y0 = np.floor(yi).astype(np.int32)
+    y1 = np.minimum(y0 + 1, gh - 1)
+    wy = (yi - y0)[:, None, None]
+    x0 = np.floor(xi).astype(np.int32)
+    x1 = np.minimum(x0 + 1, gw - 1)
+    wx = (xi - x0)[None, :, None]
+    # Pre-interpolate horizontally on the compact (gh, w, 3) strip once (~96 rows),
+    # then blend vertically in 256-row cache-hot blocks (<18 MB peak transient RAM on 24MP).
+    horiz = gain_grid[:, x0] * (1.0 - wx) + gain_grid[:, x1] * wx
+    step = 256
+    for start in range(0, h, step):
+        end = min(h, start + step)
+        g_chunk = horiz[y0[start:end]] * (1.0 - wy[start:end]) + horiz[y1[start:end]] * wy[start:end]
+        np.multiply(src[start:end], g_chunk, out=out[start:end])
+    return out
 
 
 @cache
@@ -278,8 +615,14 @@ def gain_from_linear(reference):
     check = check_reference(reference, gain)
     if check.clipped:
         raise ValueError("平场参考存在过曝通道，请降低曝光重新拍摄")
-    if check.spread > 0.12 or check.color > 0.12:
+    if check.spread > _UNEVEN_REJECT_THRESHOLD or check.color > _UNEVEN_REJECT_THRESHOLD:
         raise ValueError("参考校正后仍明显不均匀，请检查是否含底片、遮挡或明显纹理")
+    warnings = []
+    if check.spread > _UNEVEN_WARN_THRESHOLD or check.color > _UNEVEN_WARN_THRESHOLD:
+        warnings.append(
+            f"平场参考边缘衰减或色偏较大（校正残差 亮度 {check.spread:.0%} / 色彩 {check.color:.0%}）；"
+            "已放行导入，建议结合亮度/色彩强度滑块微调。"
+        )
     return (
         gain,
         check_copy(reference),
@@ -288,6 +631,7 @@ def gain_from_linear(reference):
             "after": check._asdict(),
             "channel_medians": levels.tolist(),
             "gain_range": [float(gain.min()), float(gain.max())],
+            **({"warnings": warnings} if warnings else {}),
         },
     )
 
@@ -364,6 +708,12 @@ def prepare_calibration(calibration, directory, targets=()):
                 "scope": "Single broadband reference; existing post-triplet-merge gain path, not per-LED calibration",
             }
             compatibility_report = compatibility(provenance, targets)
+            if quality.get("warnings"):
+                existing = list(compatibility_report.get("warnings", ()))
+                for warning in quality["warnings"]:
+                    if warning not in existing:
+                        existing.append(warning)
+                compatibility_report = {**compatibility_report, "warnings": existing}
             if file_identity(path) != identity:
                 raise ValueError("平场 RAW 解码期间发生变化")
             directory.mkdir(parents=True, exist_ok=True)
@@ -397,24 +747,35 @@ def prepare_calibration(calibration, directory, targets=()):
     return gain, result
 
 
-def attach_calibration(config, calibration, directory, targets=(), strength=1.0):
+def attach_calibration(
+    config,
+    calibration,
+    directory,
+    targets=(),
+    strength=1.0,
+    *,
+    color_strength=None,
+    edge_boost=0.0,
+    edge_h=0.0,
+    edge_v=0.0,
+):
     from negpy.features.flatfield.logic import flatfield_token
 
-    if (
-        isinstance(strength, bool)
-        or not isinstance(strength, (int, float))
-        or not 0 <= strength <= 2
-    ):
-        raise ValueError("平场强度需为 0..2 的数")
+    strength = validate_flatfield_strength(strength, "平场强度")
+    if color_strength is not None:
+        color_strength = validate_flatfield_strength(color_strength, "平场色彩强度")
+    edge_boost = validate_flatfield_edge_boost(edge_boost, "平场边缘补强")
+    edge_h = validate_flatfield_edge_boost(edge_h, "平场左右补强")
+    edge_v = validate_flatfield_edge_boost(edge_v, "平场上下补强")
     gain, report = prepare_calibration(calibration, directory, targets)
-    if strength != 1.0:
-        # Blend from the uncorrected source to NegPy's gain up to 100%.
-        # Above 100%, amplify its exposure correction in stops. A 200%
-        # correction squares both the brightening and attenuating gains.
-        gain = (1.0 + strength * (gain - 1.0) if strength < 1.0
-                else np.power(gain, strength))
-        if not np.isfinite(gain).all() or np.any(gain <= 0):
-            raise ValueError("此参考在指定强度下无法生成有限的正增益")
+    gain, strength_curve, effective_color = apply_strength_curve(
+        gain,
+        strength,
+        color_strength=color_strength,
+        edge_boost=edge_boost,
+        edge_h=edge_h,
+        edge_v=edge_v,
+    )
     mappings = report.get("compatibility", {}).get("sensor_mappings", [])
     if mappings:
         from .raw_flatfield import map_gain_to_sensor
@@ -436,8 +797,15 @@ def attach_calibration(config, calibration, directory, targets=(), strength=1.0)
             applied["application_mapping"] = mapping
             report = {**report, "reference_provenance": original, "provenance": applied}
         report = {**report, "sensor_mapping": mapping}
-    report = {**report, "strength": float(strength),
-              "strength_curve": "linear-blend" if strength <= 1.0 else "exposure-stops-v1"}
+    report = {
+        **report,
+        "strength": float(strength),
+        "color_strength": float(effective_color),
+        **({"edge_boost": float(edge_boost)} if edge_boost > 0.0 else {}),
+        **({"edge_h": float(edge_h)} if edge_h > 0.0 else {}),
+        **({"edge_v": float(edge_v)} if edge_v > 0.0 else {}),
+        "strength_curve": strength_curve,
+    }
     identifier = _register_render_gain(gain)
     use_render_gain_provider()
     config = replace(

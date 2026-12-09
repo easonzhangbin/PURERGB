@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from .metering_regions import _rectangle
-from .immutable_source_v44 import source_digest
+from .immutable_source_v44 import certificate_for, source_digest
 
 
 PROVIDER = "automatic-edge-metering-avoidance-v31"
@@ -166,50 +166,43 @@ def detect_automatic_avoidance(source, roi, document):
     areas = np.outer(np.diff(ys), np.diff(xs))
     for box in document["protected_rois"]:
         _rectangle(box, source.shape, "Protected measurement ROI")
+    from .adaptive_edge_v31 import _cell_density_stats
     from .parallel_meter_cells_v44 import parallel_rows
+
+    check_finite = certificate_for(source) is None
+    protected_rois = document["protected_rois"]
+    clipped_level = POLICY["clipped_level"]
 
     def measure_row(y):
         row_med = np.empty((cols, 3), np.float64)
         row_spread = np.empty(cols, np.float64)
         row_clipped = np.empty(cols, np.float64)
         row_protected = np.zeros(cols, bool)
+        y0_cell, y1_cell = ys[y], ys[y + 1]
         for x in range(cols):
-            values = source[ys[y] : ys[y + 1], xs[x] : xs[x + 1]]
-            _require(
-                np.isfinite(values).all(),
-                "Nonfinite source must be corrected before density measurement",
-            )
-            log = -np.log10(np.maximum(values.astype(np.float64), 1e-6))
-            row_med[x] = np.median(log, axis=(0, 1))
-            row_spread[x] = float(np.ptp(np.quantile(log.mean(axis=2), [0.1, 0.9])))
+            values = source[y0_cell:y1_cell, xs[x] : xs[x + 1]]
+            if check_finite and not np.isfinite(values).all():
+                raise ValueError(
+                    "Nonfinite source must be corrected before density measurement"
+                )
+            row_med[x], row_spread[x] = _cell_density_stats(values, check_finite=False)
             row_clipped[x] = float(
-                np.mean(np.all(values >= POLICY["clipped_level"], axis=2))
+                np.mean(np.all(values >= clipped_level, axis=2))
             )
-            row_protected[x] = any(
-                xs[x] < c and xs[x + 1] > a and ys[y] < d and ys[y + 1] > b
-                for a, b, c, d in document["protected_rois"]
-            )
+            if protected_rois:
+                row_protected[x] = any(
+                    xs[x] < c and xs[x + 1] > a and y0_cell < d and y1_cell > b
+                    for a, b, c, d in protected_rois
+                )
         return row_med, row_spread, row_clipped, row_protected
 
     measured = parallel_rows(source, rows, measure_row)
     if measured is None:
         for y in range(rows):
-            for x in range(cols):
-                values = source[ys[y] : ys[y + 1], xs[x] : xs[x + 1]]
-                _require(
-                    np.isfinite(values).all(),
-                    "Nonfinite source must be corrected before density measurement",
-                )
-                log = -np.log10(np.maximum(values.astype(np.float64), 1e-6))
-                med[y, x] = np.median(log, axis=(0, 1))
-                spread[y, x] = float(np.ptp(np.quantile(log.mean(axis=2), [0.1, 0.9])))
-                clipped[y, x] = float(
-                    np.mean(np.all(values >= POLICY["clipped_level"], axis=2))
-                )
-                protected[y, x] = any(
-                    xs[x] < c and xs[x + 1] > a and ys[y] < d and ys[y + 1] > b
-                    for a, b, c, d in document["protected_rois"]
-                )
+            row_med, row_spread, row_clipped, row_protected = measure_row(y)
+            med[y], spread[y], clipped[y], protected[y] = (
+                row_med, row_spread, row_clipped, row_protected,
+            )
     else:
         for y, (row_med, row_spread, row_clipped, row_protected) in enumerate(measured):
             med[y], spread[y], clipped[y], protected[y] = row_med, row_spread, row_clipped, row_protected

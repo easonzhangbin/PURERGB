@@ -8,6 +8,7 @@ Neighbourhood/geometry finishing must instead request sample_step=1 and take
 the sole final display stride after that finishing stage.
 """
 
+from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
@@ -80,17 +81,29 @@ def _prepare(source, analysis, document, working_icc, source_key, view_roi,
 
 
 class FlexDraftSampleCache:
-    """One bounded, immutable color sample; source RAW remains caller-owned."""
+    """Bounded multi-slot immutable color sample cache (proxy + fit coexist)."""
 
-    def __init__(self, budget_bytes=16 * 1024**2):
+    def __init__(self, budget_bytes=16 * 1024**2, max_entries=4):
         if type(budget_bytes) is not int or budget_bytes < 0:
             raise ValueError("Flex sample cache budget must be a nonnegative integer")
         self.budget_bytes = budget_bytes
-        self.entry = None
+        self.max_entries = max(1, int(max_entries))
+        self.entries = OrderedDict()
         self.retained_bytes = 0
 
+    @property
+    def entry(self):
+        return next(reversed(self.entries.values())) if self.entries else None
+
+    @entry.setter
+    def entry(self, value):
+        self.clear()
+        if value is not None:
+            self.entries[value["key"]] = value
+            self.retained_bytes = value["pixels"].nbytes
+
     def clear(self):
-        self.entry = None
+        self.entries.clear()
         self.retained_bytes = 0
 
     def render(
@@ -102,10 +115,12 @@ class FlexDraftSampleCache:
             sample_step, experimental_film=experimental_film,
         )
         # _prepare strictly rechecks resource bytes even for a hot result.
-        if self.entry is not None and self.entry["key"] == key:
-            receipt = deepcopy(self.entry["receipt"])
+        cached = self.entries.get(key)
+        if cached is not None:
+            self.entries.move_to_end(key)
+            receipt = deepcopy(cached["receipt"])
             receipt["preview"]["cache_hit"] = True
-            return self.entry["pixels"].copy(), working_icc, receipt
+            return cached["pixels"].copy(), working_icc, receipt
         output, icc, receipt = render_flex_research_workflow(
             sample, analysis, controls, working_icc=working_icc,
             source_key=source_key, source_geometry=geometry,
@@ -120,11 +135,16 @@ class FlexDraftSampleCache:
             native_render_calls=0, output_finishing_applied=False,
             source_integrity_scope="Caller authenticates full source; this helper hashes the requested sample",
         )
-        self.clear()
         if output.nbytes <= self.budget_bytes:
             retained = np.frombuffer(output.tobytes(), dtype=np.uint16).reshape(output.shape)
-            self.entry = dict(key=key, pixels=retained, receipt=deepcopy(receipt))
-            self.retained_bytes = retained.nbytes
+            while self.entries and (
+                len(self.entries) >= self.max_entries
+                or self.retained_bytes + retained.nbytes > self.budget_bytes
+            ):
+                _, evicted = self.entries.popitem(last=False)
+                self.retained_bytes -= evicted["pixels"].nbytes
+            self.entries[key] = dict(key=key, pixels=retained, receipt=deepcopy(receipt))
+            self.retained_bytes += retained.nbytes
         return output, icc, receipt
 
 

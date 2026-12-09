@@ -8,8 +8,12 @@ footer, and the photo canvas with the original charcoal/amber palette.
 
 from collections import Counter
 from copy import deepcopy
+import hashlib
+import io
 import json
+import math
 from pathlib import Path
+import sys
 import uuid
 
 import numpy as np
@@ -41,7 +45,6 @@ from PyQt6.QtGui import QFontDatabase
 from . import WORKSPACE_ROOT
 from .workflow_progress import WorkflowProgressBar
 from .branding import pureneg_powered_label, pureneg_wordmark_label
-from .native import sha256
 from .raw_import import file_identity
 from .preview_ui import Canvas, Work, display_image
 from .tasks import Tasks
@@ -75,7 +78,16 @@ def _last_brush_radius():
     return value if type(value) is int and 1 <= value <= 96 else 8
 
 
-REVIEW_QSS = f"""
+REVIEW_PANELS_QSS = """
+QFrame#reviewToolbar, QFrame#reviewSidebar {
+    background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 rgba(255,255,255,26), stop:1 rgba(255,255,255,11));
+    border:1px solid rgba(255,255,255,44); border-radius:12px; }
+QFrame#reviewToolbar[nativeMaterial="true"], QFrame#reviewSidebar[nativeMaterial="true"] {
+    background:transparent; border-color:transparent; }
+"""
+
+REVIEW_QSS = REVIEW_PANELS_QSS + f"""
 QDialog {{ background:{CHARCOAL}; }}
 QLabel {{ background:transparent; font-size:12px; color:{LIGHT}; }}
 QLabel#reviewSectionIndex {{ color:{SECONDARY}; font-size:11px; font-weight:600; }}
@@ -88,9 +100,6 @@ QLabel#reviewRowTitle {{ color:{SECONDARY}; font-size:11px; }}
 QLabel#reviewValue {{ color:{AMBER}; font-size:11px; }}
 QLabel#reviewPowered {{ color:{SECONDARY}; font-size:11px; }}
 QLabel#reviewMessage {{ color:{SECONDARY}; font-size:12px; }}
-QFrame#reviewToolbar, QFrame#reviewSidebar {{
-    background:rgba(255,255,255,15); border:1px solid rgba(255,255,255,26);
-    border-radius:12px; }}
 QFrame#photoWell {{ background:transparent; border:1px solid rgba(255,255,255,22);
     border-radius:12px; }}
 QFrame#reviewSeparator {{ background:rgba(255,255,255,26); max-height:1px; border:0; }}
@@ -98,10 +107,13 @@ QPushButton {{ background:rgba(255,255,255,22); border:1px solid rgba(255,255,25
     border-radius:9px; padding:5px 12px; min-height:18px; color:{LIGHT};
     font-size:12px; }}
 QPushButton:hover {{ background:rgba(255,255,255,30); border-color:rgba(255,255,255,60); }}
+QPushButton:pressed {{ background:rgba(240,160,85,48); border-color:{AMBER}; }}
+QPushButton:focus {{ border-color:{AMBER}; }}
 QPushButton:disabled {{ color:rgba(196,196,196,110); background:rgba(255,255,255,12); }}
 QPushButton#reviewPrimary {{ background:{AMBER}; color:#24150C; font-weight:600;
     border:0; padding:6px 12px; }}
 QPushButton#reviewPrimary:hover {{ background:#f7b069; }}
+QPushButton#reviewPrimary:pressed {{ background:#d98a42; }}
 QPushButton#reviewPrimary:disabled {{ background:rgba(255,255,255,12);
     color:rgba(196,196,196,120); }}
 QCheckBox {{ color:{LIGHT}; font-size:12px; spacing:7px; background:transparent; }}
@@ -122,10 +134,8 @@ QSlider::handle:horizontal {{ background:{LIGHT}; border:1px solid rgba(255,255,
 QSlider::handle:horizontal:disabled {{ background:rgba(196,196,196,120); }}
 QScrollArea {{ background:transparent; border:0; }}
 QDialog[nativeMaterial="true"] {{ background:transparent; }}
-QFrame#reviewToolbar[nativeMaterial="true"], QFrame#reviewSidebar[nativeMaterial="true"] {{
-    background:transparent; border-color:transparent; }}
 QPushButton[nativeMaterial="true"], QPushButton[nativeMaterial="true"]:hover,
-QPushButton[nativeMaterial="true"]:checked, QPushButton[nativeMaterial="true"]:disabled,
+QPushButton[nativeMaterial="true"]:pressed, QPushButton[nativeMaterial="true"]:checked, QPushButton[nativeMaterial="true"]:disabled,
 QComboBox[nativeMaterial="true"], QComboBox[nativeMaterial="true"]:hover {{
     background:transparent; border-color:transparent; }}
 QPushButton#reviewPrimary[nativeMaterial="true"] {{
@@ -138,8 +148,17 @@ REVIEW_LIGHT_QSS = """
 QDialog { background:#f4f2ef; }
 QDialog[nativeMaterial="true"] { background:transparent; }
 QLabel, QPushButton, QCheckBox { color:#272523; }
+QLabel#reviewHeading, QLabel#reviewSectionTitle, QListWidget#reviewRegions { color:#272523; }
 QLabel#reviewSectionIndex, QLabel#reviewHint, QLabel#reviewLegend,
 QLabel#reviewRowTitle, QLabel#reviewPowered, QLabel#reviewMessage { color:#514c46; }
+QFrame#reviewToolbar, QFrame#reviewSidebar, QListWidget#reviewRegions {
+    background:#fbfaf8; border-color:#cbc6bf; }
+QFrame#reviewSeparator { background:#d4cfc8; }
+QPushButton { background:#faf9f7; border-color:#c9c2ba; }
+QPushButton:hover { background:#fff; border-color:#978a7f; }
+QPushButton:pressed { background:#efd4b9; border-color:#9a551e; }
+QPushButton:focus { border-color:#94501b; }
+QPushButton#reviewPrimary[nativeMaterial="true"] { color:#321b0a; }
 QLabel#reviewCounts, QLabel#reviewValue { color:#8c420d; }
 QPushButton:disabled, QCheckBox:disabled { color:#74716f; }
 """
@@ -195,6 +214,133 @@ def review_separator():
     return line
 
 
+def _build_tinted_mask(alpha, color):
+    """Build a binary-coverage Format_RGBA8888 overlay QImage in one pass."""
+    if alpha is None:
+        return None
+    height, width = alpha.shape
+    image = QImage(width, height, QImage.Format.Format_RGBA8888)
+    if image.isNull():
+        return None
+    buffer = image.bits()
+    buffer.setsize(image.sizeInBytes())
+    r, g, b = color.red(), color.green(), color.blue()
+    if sys.byteorder == "little" and image.bytesPerLine() % 4 == 0:
+        rgb_le = np.uint32(r | (g << 8) | (b << 16))
+        rgba_on = np.uint32(rgb_le | (255 << 24))
+        u32 = np.ndarray((height, width), dtype=np.uint32, buffer=buffer,
+                         strides=(image.bytesPerLine(), 4))
+        u32.fill(rgb_le)
+        u32[alpha != 0] = rgba_on
+    else:
+        image.fill(QColor(r, g, b, 0))
+        rgba = np.ndarray((height, width, 4), dtype=np.uint8, buffer=buffer,
+                          strides=(image.bytesPerLine(), 4, 1))
+        coverage = rgba[..., 3]
+        np.greater(alpha, 0, out=coverage)
+        coverage *= 255
+    return image
+
+
+def _load_sparse_clean_image(record, raw_mask, original, target):
+    """Stream-verify uncompressed cleaned TIFF and ICC-convert only mask pixels.
+
+    Because verify_repair guarantees outside_mask_changed_pixels == 0 and ICC
+    conversion is strictly per-pixel, patching only active mask pixels onto a
+    copy of the already-converted original QImage is bit-identical to full
+    conversion while avoiding gigabyte-scale temporary buffers on 24MP-96MP.
+    """
+    if (
+        original is None
+        or original.isNull()
+        or target is None
+        or record.get("outside_mask_changed_pixels") != 0
+        or raw_mask is None
+        or raw_mask.ndim != 2
+        or raw_mask.shape != (original.height(), original.width())
+    ):
+        return None
+    digest = record.get("sha256")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return None
+    path = Path(record["path"])
+    if not path.is_file():
+        return None
+    from .preview_data import contiguous_rgb_layout
+    from .workflow_display_cache import _interactive_converted_image
+
+    path = path.resolve(strict=True)
+    before = file_identity(path)
+    file_size = before[2]
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream, tifffile.TiffFile(stream) as tif:
+        layout = contiguous_rgb_layout(tif, file_size)
+        if layout is None:
+            return None
+        shape, icc, offset, dtype = layout
+        if shape[0] != original.height() or shape[1] != original.width() or shape[2] != 3:
+            return None
+        active_total = int(np.count_nonzero(raw_mask))
+        # Fall back to the full converter if a huge portion of the frame is masked.
+        if active_total > (shape[0] * shape[1]) * 0.35:
+            return None
+        stream.seek(0)
+        remaining = offset
+        while remaining > 0:
+            chunk = stream.read(min(remaining, 1 << 20))
+            if not chunk:
+                raise ValueError("审核预览 TIFF 头部不完整")
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        row_bytes = shape[1] * shape[2] * dtype.itemsize
+        rows_per_chunk = max(1, (8 * 1024 * 1024) // row_bytes)
+        ys_list, xs_list, px_list = [], [], []
+        for start in range(0, shape[0], rows_per_chunk):
+            stop = min(start + rows_per_chunk, shape[0])
+            size = (stop - start) * row_bytes
+            chunk = stream.read(size)
+            if len(chunk) != size:
+                raise ValueError("审核预览 TIFF 像素区不完整")
+            hasher.update(chunk)
+            mb = raw_mask[start:stop]
+            if mb.any():
+                arr = np.frombuffer(chunk, dtype=dtype).reshape(stop - start, shape[1], 3)
+                ry, rx = np.nonzero(mb)
+                ys_list.append(ry + start)
+                xs_list.append(rx)
+                px_list.append(arr[ry, rx].copy())
+        while True:
+            tail = stream.read(1 << 20)
+            if not tail:
+                break
+            hasher.update(tail)
+    if hasher.hexdigest() != digest or file_identity(path) != before:
+        raise ValueError("审核预览 TIFF 哈希校验失败或在读取期间变化")
+    delta = original.copy()
+    if not px_list:
+        return delta
+    ys = np.concatenate(ys_list)
+    xs = np.concatenate(xs_list)
+    patch = np.concatenate(px_list, axis=0).reshape(1, -1, 3)
+    patch_img = _interactive_converted_image(patch, icc, target, "off", 1)
+    if patch_img.isNull() or patch_img.format() != delta.format():
+        return None
+    bpp = delta.depth() // 8
+    pbuf = patch_img.bits()
+    pbuf.setsize(patch_img.sizeInBytes())
+    dbuf = delta.bits()
+    dbuf.setsize(delta.sizeInBytes())
+    src_arr = np.ndarray((len(ys), bpp), dtype=np.uint8, buffer=pbuf)
+    dst_arr = np.ndarray(
+        (delta.height(), delta.width(), bpp),
+        dtype=np.uint8,
+        buffer=dbuf,
+        strides=(delta.bytesPerLine(), bpp, 1),
+    )
+    dst_arr[ys, xs] = src_arr
+    return delta
+
+
 class RepairCanvas(Canvas):
     stroke_completed = pyqtSignal(object)
     split_moved = pyqtSignal(float)
@@ -206,6 +352,8 @@ class RepairCanvas(Canvas):
         self.points = []
         self.stroke_tool = None
         self.stroke_radius = 0
+        self._active_path_key = None
+        self._active_stroke_path = QPainterPath()
         self.hover = None
         self._cursor_rect = QRect()
         self.show_edit_preview = True
@@ -213,11 +361,11 @@ class RepairCanvas(Canvas):
         self.pending_add = QPainterPath()
         self.mask = None
         self.show_mask = True
-        # Detection markers mirror PURE Neg's inspection rings.
+        # Detection markers mirror PURE Neg's inspection rings (off by default).
         self.markers = []
         self.excluded_ids = set()
         self.selected_id = None
-        self.show_markers = True
+        self.show_markers = False
         self.mask_opacity = 0.7
         self.mask_color = QColor(255, 37, 77)
         self._mask_alpha = None
@@ -242,25 +390,7 @@ class RepairCanvas(Canvas):
         self.update()
 
     def _rebuild_mask(self):
-        if self._mask_alpha is None:
-            self.mask = None
-            return
-        alpha = self._mask_alpha
-        height, width = alpha.shape
-        image = QImage(width, height, QImage.Format.Format_RGBA8888)
-        if image.isNull():
-            self.mask = None
-            return
-        color = self.mask_color
-        image.fill(QColor(color.red(), color.green(), color.blue(), 0))
-        buffer = image.bits()
-        buffer.setsize(image.sizeInBytes())
-        rgba = np.ndarray((height, width, 4), dtype=np.uint8, buffer=buffer,
-                          strides=(image.bytesPerLine(), 4, 1))
-        coverage = rgba[..., 3]
-        np.greater(alpha, 0, out=coverage)
-        coverage *= 255
-        self.mask = image
+        self.mask = _build_tinted_mask(self._mask_alpha, self.mask_color)
 
     def _marker_rect(self, region):
         """Image-space region rect mapped to the widget, with the original's
@@ -278,30 +408,60 @@ class RepairCanvas(Canvas):
             center.x() - width / 2, center.y() - height / 2, width, height
         )
 
-    def _draw_markers(self, painter):
+    def _draw_markers(self, painter, clip_rect=None):
+        ox, oy, zoom = self.origin.x(), self.origin.y(), self.zoom
+        visible = QRectF(clip_rect if clip_rect is not None else self.rect()).adjusted(-16, -16, 16, 16)
+        v_left, v_top, v_right, v_bottom = visible.left(), visible.top(), visible.right(), visible.bottom()
+        active_color = QColor(self.mask_color.red(), self.mask_color.green(), self.mask_color.blue(), 242)
+        active_pen = QPen(active_color, 1.5)
+        selected_pen = QPen(active_color, 2.5)
+        selected_halo_pen = QPen(QColor(255, 255, 255, 242), 1.0)
+        excluded_pen = QPen(QColor(EXCLUDED_GRAY), 1.5)
+        excluded_pen.setStyle(Qt.PenStyle.CustomDashLine)
+        excluded_pen.setDashPattern([4, 3])
+        excluded_ids = self.excluded_ids
+        selected_id = self.selected_id
+        current_kind = None
+        selected_rect = None
         for region in self.markers:
-            rect = self._marker_rect(region)
-            excluded = region["id"] in self.excluded_ids
-            selected = region["id"] == self.selected_id
-            if excluded:
-                pen = QPen(QColor(EXCLUDED_GRAY), 1.5)
-                pen.setStyle(Qt.PenStyle.CustomDashLine)
-                pen.setDashPattern([4, 3])
+            rw_img, rh_img = region["width"], region["height"]
+            cx = ox + (region["x"] + rw_img * 0.5) * zoom
+            cy = oy + (region["y"] + rh_img * 0.5) * zoom
+            w = rw_img * zoom + 6.0
+            if w < 12.0:
+                w = 12.0
+            h = rh_img * zoom + 6.0
+            if h < 12.0:
+                h = 12.0
+            half_w = w * 0.5
+            half_h = h * 0.5
+            if cx + half_w < v_left or cx - half_w > v_right or cy + half_h < v_top or cy - half_h > v_bottom:
+                continue
+            rid = region["id"]
+            rect = QRectF(cx - half_w, cy - half_h, w, h)
+            if rid == selected_id:
+                selected_rect = rect
+                if rid in excluded_ids:
+                    if current_kind != "excluded":
+                        painter.setPen(excluded_pen)
+                        current_kind = "excluded"
+                else:
+                    painter.setPen(selected_pen)
+                    current_kind = "selected"
+                painter.drawEllipse(rect)
+            elif rid in excluded_ids:
+                if current_kind != "excluded":
+                    painter.setPen(excluded_pen)
+                    current_kind = "excluded"
+                painter.drawEllipse(rect)
             else:
-                pen = QPen(
-                    QColor(
-                        self.mask_color.red(),
-                        self.mask_color.green(),
-                        self.mask_color.blue(),
-                        242,
-                    ),
-                    2.5 if selected else 1.5,
-                )
-            painter.setPen(pen)
-            painter.drawEllipse(rect)
-            if selected:
-                painter.setPen(QPen(QColor(255, 255, 255, 242), 1.0))
-                painter.drawEllipse(rect.adjusted(-3, -3, 3, 3))
+                if current_kind != "active":
+                    painter.setPen(active_pen)
+                    current_kind = "active"
+                painter.drawEllipse(rect)
+        if selected_rect is not None:
+            painter.setPen(selected_halo_pen)
+            painter.drawEllipse(selected_rect.adjusted(-3, -3, 3, 3))
 
     def _draw_split_grip(self, painter):
         """The original's draggable ◀ ▶ grip on the split divider."""
@@ -423,13 +583,48 @@ class RepairCanvas(Canvas):
             self.hover = event.position()
             p = self.point(self.hover)
             self.points = [p] if p else []
+            self._active_path_key = None
             self.stroke_tool, self.stroke_radius = self.brush, self.radius
+            if p:
+                self.update(self._segment_widget_rect(p, p, self.stroke_radius))
             self._update_cursor()
         elif near_split:
             self._split_drag = True
         else:
             self._split_drag = False
             super().mousePressEvent(event)
+
+    def _segment_widget_rect(self, p0, p1, radius):
+        zoom = self.zoom
+        ox, oy = self.origin.x(), self.origin.y()
+        pad = radius * zoom + 4.0
+        x0 = ox + min(p0[0], p1[0]) * zoom - pad
+        y0 = oy + min(p0[1], p1[1]) * zoom - pad
+        x1 = ox + max(p0[0], p1[0]) * zoom + pad
+        y1 = oy + max(p0[1], p1[1]) * zoom + pad
+        return QRectF(x0, y0, x1 - x0, y1 - y0).toAlignedRect()
+
+    def _draw_subimage(self, painter, target, image, dirty_rect):
+        clipped = QRectF(dirty_rect).intersected(target)
+        if clipped.isEmpty() or self.zoom <= 0:
+            return
+        img_w, img_h = image.width(), image.height()
+        ox, oy, zoom = self.origin.x(), self.origin.y(), self.zoom
+        x0 = max(0, int(math.floor((clipped.left() - ox) / zoom)) - 1)
+        y0 = max(0, int(math.floor((clipped.top() - oy) / zoom)) - 1)
+        x1 = min(img_w, int(math.ceil((clipped.right() - ox) / zoom)) + 1)
+        y1 = min(img_h, int(math.ceil((clipped.bottom() - oy) / zoom)) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        dst = QRectF(ox + x0 * zoom, oy + y0 * zoom, (x1 - x0) * zoom, (y1 - y0) * zoom)
+        painter.drawImage(dst, image, QRectF(x0, y0, x1 - x0, y1 - y0))
+
+    def _active_path(self):
+        key = (len(self.points), tuple(self.points[-1]), self.stroke_radius)
+        if self._active_path_key != key:
+            self._active_stroke_path = self._stroke_path(self.points, self.stroke_radius)
+            self._active_path_key = key
+        return self._active_stroke_path
 
     def mouseMoveEvent(self, event):
         self.hover = event.position()
@@ -440,11 +635,14 @@ class RepairCanvas(Canvas):
         elif self.points:
             p = self.point(self.hover)
             if p and p != self.points[-1]:
+                prev = self.points[-1]
                 if len(self.points) >= 2048:
                     self.points = self.points[::2]
+                    self._active_path_key = None
                     self.update()
                 self.points.append(p)
-                self.update()
+                self._active_path_key = None
+                self.update(self._segment_widget_rect(prev, p, self.stroke_radius))
         else:
             super().mouseMoveEvent(event)
         self._update_cursor()
@@ -457,6 +655,7 @@ class RepairCanvas(Canvas):
             if point and point != self.points[-1] and len(self.points) < 2048:
                 self.points.append(point)
             points, self.points = self.points, []
+            self._active_path_key = None
             self.stroke_completed.emit(
                 {"kind": self.stroke_tool, "radius": int(self.stroke_radius), "points": points}
             )
@@ -468,17 +667,17 @@ class RepairCanvas(Canvas):
         super().paintEvent(event)
         if not self.current:
             return
+        dirty_rect = event.rect()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         erase, add = self.pending_erase, self.pending_add
+        active_erase = active_add = None
         if self.points:
-            path = self._stroke_path(self.points, self.stroke_radius)
+            active = self._active_path()
             if self.stroke_tool == "erase":
-                erase = erase.united(path)
-                add = add.subtracted(path)
+                active_erase = active
             else:
-                add = add.united(path)
-                erase = erase.subtracted(path)
+                active_add = active
         target = QRectF(self.origin, self.current.size().toSizeF() * self.zoom)
         transform = QTransform.fromTranslate(self.origin.x(), self.origin.y()).scale(self.zoom, self.zoom)
         painter.save()
@@ -488,24 +687,39 @@ class RepairCanvas(Canvas):
                 QRectF(self.width() * self.fraction, 0, self.width(), self.height()),
                 Qt.ClipOperation.IntersectClip,
             )
-        if self.show_edit_preview and self.reference and not erase.isEmpty():
-            restored = transform.map(erase)
-            painter.save()
-            painter.setClipPath(restored, Qt.ClipOperation.IntersectClip)
-            painter.drawImage(target, self.reference)
-            painter.restore()
+        has_erase = not erase.isEmpty() or active_erase is not None
+        if self.show_edit_preview and self.reference and has_erase:
+            if not erase.isEmpty():
+                restored_pending = transform.map(erase)
+                painter.save()
+                painter.setClipPath(restored_pending, Qt.ClipOperation.IntersectClip)
+                self._draw_subimage(painter, target, self.reference, dirty_rect)
+                painter.restore()
+            if active_erase is not None:
+                restored_active = transform.map(active_erase)
+                painter.save()
+                painter.setClipPath(restored_active, Qt.ClipOperation.IntersectClip)
+                self._draw_subimage(painter, target, self.reference, dirty_rect)
+                painter.restore()
             visible = QPainterPath()
-            visible.addRect(target)
-            painter.setClipPath(visible.subtracted(restored), Qt.ClipOperation.IntersectClip)
+            visible.addRect(QRectF(dirty_rect).intersected(target))
+            if not erase.isEmpty():
+                visible = visible.subtracted(transform.map(erase))
+            if active_erase is not None:
+                visible = visible.subtracted(transform.map(active_erase))
+            painter.setClipPath(visible, Qt.ClipOperation.IntersectClip)
         if self.show_mask and self.mask:
             painter.setOpacity(self.mask_opacity)
-            painter.drawImage(target, self.mask)
+            self._draw_subimage(painter, target, self.mask, dirty_rect)
             painter.setOpacity(1)
-        if self.show_mask and self.show_edit_preview and not add.isEmpty():
+        if self.show_mask and self.show_edit_preview and (not add.isEmpty() or active_add is not None):
             color = QColor(self.mask_color)
             color.setAlphaF(self.mask_opacity)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.fillPath(transform.map(add), color)
+            if not add.isEmpty():
+                painter.fillPath(transform.map(add), color)
+            if active_add is not None:
+                painter.fillPath(transform.map(active_add), color)
         painter.restore()
         if self.show_markers and self.markers:
             painter.save()
@@ -513,7 +727,7 @@ class RepairCanvas(Canvas):
                 painter.setClipRect(
                     QRectF(self.width() * self.fraction, 0, self.width(), self.height())
                 )
-            self._draw_markers(painter)
+            self._draw_markers(painter, dirty_rect)
             painter.restore()
         if self.split:
             self._draw_split_grip(painter)
@@ -543,8 +757,9 @@ class RepairPreparingDialog(QDialog):
         outer.setSpacing(14)
 
         self.header = QFrame()
-        self.header.setObjectName("reviewPreparingHeader")
+        self.header.setObjectName("reviewToolbar")
         heading = QHBoxLayout(self.header)
+        heading.setContentsMargins(12, 8, 12, 8)
         heading.setSpacing(12)
         try:
             heading.addWidget(pureneg_wordmark_label(26))
@@ -587,17 +802,18 @@ class RepairPreparingDialog(QDialog):
         outer.addLayout(row)
         self._failed = False
         observe_appearance(self, self._apply_theme)
+        QApplication.styleHints().colorSchemeChanged.connect(self._apply_theme)
         self._apply_theme()
 
-    def _apply_theme(self):
-        obsidian = obsidian_enabled()
-        self.header.layout().setContentsMargins(*(12, 8, 12, 8) if obsidian else (0, 0, 0, 0))
-        self.header.setStyleSheet(
-            "QFrame#reviewPreparingHeader {"
-            "background:#141517; border:1px solid #34363c; border-radius:12px;}"
-            if obsidian else ""
-        )
-        self.update()
+    def _apply_theme(self, *_):
+        # This header shares the review toolbar's registered native material.
+        if obsidian_enabled():
+            surface = REVIEW_OBSIDIAN_QSS
+        elif not system_dark():
+            surface = REVIEW_LIGHT_QSS
+        else:
+            surface = ""
+        self.header.setStyleSheet(REVIEW_PANELS_QSS + surface)
 
     def _request_cancel(self):
         self.cancel_button.setEnabled(False)
@@ -707,10 +923,11 @@ class SegmentedRow(QWidget):
 
     def _apply_palette(self, *_):
         obsidian = obsidian_enabled()
-        text, active = (SECONDARY, AMBER) if system_dark() else ("#4c4845", "#8c420d")
-        background = "#1a1c20" if obsidian else "rgba(255,255,255,18)"
-        hover = "#292c31" if obsidian else "rgba(255,255,255,24)"
-        selection = "#493221" if obsidian else "rgba(240,160,85,36)"
+        dark = obsidian or system_dark()
+        text, active = (SECONDARY, AMBER) if dark else ("#4c4845", "#773a0c")
+        background = "rgba(255,255,255,18)" if dark else "#e6e2dd"
+        hover = "rgba(255,255,255,24)" if dark else "#f4f1ee"
+        selection = "#493221" if dark else "#f9e5d0"
         self.setStyleSheet(
             f"""
             QWidget#repairSegmentedRow {{background:{background};
@@ -718,10 +935,12 @@ class SegmentedRow(QWidget):
             QToolButton {{font-size:12px;border:0;border-radius:8px;padding:0 10px;
                 color:{text};background:transparent;}}
             QToolButton:hover {{background:{hover};}}
-            QToolButton:checked {{color:{active};background:{selection};}}
+            QToolButton:checked, QToolButton:pressed {{color:{active};background:{selection};}}
+            QToolButton:focus {{border:1px solid {active};}}
             QToolButton:disabled {{color:rgba(196,196,196,100);}}
-            QToolButton[nativeMaterial="true"] {{background:transparent;}}
-            QToolButton[nativeMaterial="true"]:checked:enabled {{color:{LIGHT};}}
+            QToolButton[nativeMaterial="true"], QToolButton[nativeMaterial="true"]:pressed,
+            QToolButton[nativeMaterial="true"]:checked {{background:transparent;}}
+            QToolButton[nativeMaterial="true"]:checked:enabled {{color:{LIGHT if dark else "#321b0a"};}}
             """
         )
 
@@ -977,7 +1196,7 @@ class RepairDialog(QDialog):
         display_options = QVBoxLayout()
         display_options.setSpacing(6)
         self.markers_toggle = ReviewCheckBox("显示自动检测圈")
-        self.markers_toggle.setChecked(True)
+        self.markers_toggle.setChecked(False)
         self.markers_toggle.toggled.connect(self.markers_changed)
         display_options.addWidget(self.markers_toggle)
         self.list_toggle = ReviewCheckBox("展开点位列表")
@@ -1266,6 +1485,7 @@ class RepairDialog(QDialog):
         binding = self._review_binding()
         previous = self._visible_review
         cached_original = self.original if previous and binding and previous["binding"] == binding else None
+        mask_color = QColor(self.canvas.mask_color)
         edits = deepcopy(self.receipt["edits"])
 
         def review_image(packet):
@@ -1274,13 +1494,21 @@ class RepairDialog(QDialog):
             return display_image(packet, display)
 
         def read():
-            clean = review_image(record)
-            original = cached_original if cached_original is not None else review_image(source)
-            if sha256(record["mask_path"]) != record["mask_sha256"]:
+            mask_bytes = Path(record["mask_path"]).read_bytes()
+            if hashlib.sha256(mask_bytes).hexdigest() != record["mask_sha256"]:
                 raise ValueError("审核蒙版发生变化")
-            mask = tifffile.imread(record["mask_path"]).squeeze()
-            alpha = np.where(mask > 0, 255, 0).astype(np.uint8)
-            return original, dict(clean=clean, alpha=alpha, binding=binding, edits=edits, record=record)
+            mask = tifffile.imread(io.BytesIO(mask_bytes)).squeeze()
+            alpha = np.ascontiguousarray(mask, dtype=np.uint8)
+            original = cached_original if cached_original is not None else review_image(source)
+            clean = None
+            if cache is not None and target is not None and target.icc == display:
+                clean = _load_sparse_clean_image(record, alpha, original, target)
+            if clean is None:
+                clean = review_image(record)
+            tinted = (mask_color, _build_tinted_mask(alpha, mask_color))
+            return original, dict(
+                clean=clean, alpha=alpha, tinted=tinted, binding=binding, edits=edits, record=record
+            )
 
         job = Work(0, read)
         job.signals.done.connect(self.images_ready)

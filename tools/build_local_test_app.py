@@ -238,6 +238,9 @@ def build(output, *, portable=False, build_number="15", test_build=False, qt_pac
                 "CFBundleDisplayName": "PURE RGB 测试版" if test_build else "PURE RGB",
                 "CFBundleExecutable": executable.name,
                 "CFBundlePackageType": "APPL",
+                "DTSDKName": "macosx" + subprocess.check_output(
+                    ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True,
+                ).strip(),
                 "CFBundleShortVersionString": release,
                 "CFBundleVersion": str(build_number),
                 "CFBundleIconFile": "AppIcon.icns",

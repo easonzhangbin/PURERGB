@@ -11,13 +11,18 @@ import math
 import sys
 import weakref
 
-from .workflow_ultrathin import make_material, set_material_radius
+from .workflow_ultrathin import (
+    make_glass_container,
+    make_material,
+    native_control_design,
+    set_material_radius,
+)
 from .workflow_glass import WORKFLOW_ACCENT, system_dark
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QTimer, pyqtSlot
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QLabel, QPushButton, QSlider, QStyle,
+    QApplication, QComboBox, QFrame, QLabel, QPushButton, QScrollArea, QSlider, QStyle,
     QStyleOptionSlider, QToolButton, QWidget,
 )
 
@@ -36,16 +41,18 @@ _EVENTS = {
     QEvent.Type.Hide,
     QEvent.Type.ParentChange,
     QEvent.Type.EnabledChange,
-    QEvent.Type.DynamicPropertyChange,
     QEvent.Type.Wheel,
     QEvent.Type.WindowStateChange,
     QEvent.Type.ChildAdded,
     QEvent.Type.ChildRemoved,
+    QEvent.Type.ChildPolished,
     QEvent.Type.ZOrderChange,
 }
 
 
 def _role(widget):
+    if widget.property("nativeStageTabs"):
+        return None
     if widget.property("glassMenuStrip"):
         return "menu-strip"
     if widget.property("nativeScrollEdge"):
@@ -60,6 +67,8 @@ def _role(widget):
         if widget.property("motionPaintedSlider"):
             return None
         return "slider-thumb"
+    if widget.property("stageOpticalLabel"):
+        return None
     if isinstance(widget, QPushButton):
         ancestor = widget.parentWidget()
         while ancestor is not None:
@@ -71,7 +80,7 @@ def _role(widget):
     return None
 
 
-def _visible_rect(widget, window, part=None):
+def _visible_rect(widget, window, part=None, optical_margin=0):
     """Return full and ancestor-clipped geometry in window logical points."""
     if not window.isVisible() or not widget.isVisibleTo(window):
         return None
@@ -79,7 +88,9 @@ def _visible_rect(widget, window, part=None):
         return None
     local = QRect(QPoint(), widget.size()) if part is None else part
     full = QRect(widget.mapTo(window, local.topLeft()), local.size())
-    clipped = QRect(full)
+    # AppKit draws the bezel highlight and edge shadow outside the button's
+    # alignment rect. Keep this spill, still clipped to the real viewport.
+    clipped = full.adjusted(-optical_margin, -optical_margin, optical_margin, optical_margin)
     ancestor = widget.parentWidget()
     while ancestor is not None:
         bounds = QRect(ancestor.mapTo(window, QPoint(0, 0)), ancestor.size())
@@ -108,7 +119,9 @@ def _native_types(AppKit):
                 return None
 
             def isFlipped(self):
-                return getattr(self, "workflow_flipped", False)
+                # Tint and text subviews use the default. Avoid a PyObjC
+                # selector lookup for a missing attribute on each composition.
+                return self.__dict__.get("workflow_flipped", False)
 
         wrapper = PUREWorkflowPassiveMaterialClipV36
     return wrapper
@@ -123,7 +136,10 @@ class MaterialBinder(QObject):
         self.view, self.container = view, container
         self.report = report
         self.entries = {}
-        self.watched = set()
+        # SIP can recreate a Python wrapper for a Qt-owned child (e.g. a
+        # scrollbar). Keep one wrapper per observed widget until destruction
+        # so a later scan cannot register it again or reuse another widget's id.
+        self.watched = {}
         self.disposed = False
         self._syncing = False
         self._dirty = True
@@ -131,8 +147,49 @@ class MaterialBinder(QObject):
         self._layout_depth = 0
         self._settling_layout = False
         self._frame_depth = 0
+        self._deferred_page_size = None
         self._frame_needs_native_display = False
+        self._frame_geometry_dirty = False
         self.clip_class = _native_types(AppKit)
+        # Keep three explicit z-ordered native layers beneath Qt's content view:
+        #   1. panel_host   (bottom): container panels (glassPanel / headers)
+        #   2. glass_container (mid): NSGlassEffectContainerView merging sibling
+        #                             NSGlassEffectView capsules
+        #   3. button_host     (top): native NSButton(NSBezelStyleGlass) bezels
+        # Keeping panels and NSButtons out of NSGlassEffectContainerView
+        # prevents AppKit's container from compositing a panel glass plane over
+        # NSButton bezels and blurring them.
+        bounds = ((0, 0), (container.bounds().size.width, container.bounds().size.height))
+        flipped = bool(container.isFlipped())
+        self.panel_host = self.clip_class.alloc().initWithFrame_(bounds)
+        self.panel_host.workflow_flipped = flipped
+        self.panel_host.setAutoresizingMask_(18)
+        self.panel_host.setAccessibilityElement_(False)
+        container.addSubview_positioned_relativeTo_(self.panel_host, AppKit.NSWindowBelow, view)
+        self.glass_container, self.glass_host = make_glass_container(
+            AppKit,
+            bounds,
+            spacing=8.0,
+            content_class=self.clip_class,
+            flipped=flipped,
+        )
+        if self.glass_container is not None:
+            container.addSubview_positioned_relativeTo_(self.glass_container, AppKit.NSWindowBelow, view)
+        # Controls inside a QScrollArea can be partially clipped by their
+        # scroll viewport. NSGlassEffectContainerView renders descendant
+        # NSGlassEffectViews in its unified glass pass without obeying an
+        # intermediate wrapper's clip bounds, so scrollable glass capsules sit
+        # in this plain clipped layer between glass_container and button_host.
+        self.scroll_glass_host = self.clip_class.alloc().initWithFrame_(bounds)
+        self.scroll_glass_host.workflow_flipped = flipped
+        self.scroll_glass_host.setAutoresizingMask_(18)
+        self.scroll_glass_host.setAccessibilityElement_(False)
+        container.addSubview_positioned_relativeTo_(self.scroll_glass_host, AppKit.NSWindowBelow, view)
+        self.button_host = self.clip_class.alloc().initWithFrame_(bounds)
+        self.button_host.workflow_flipped = flipped
+        self.button_host.setAutoresizingMask_(18)
+        self.button_host.setAccessibilityElement_(False)
+        container.addSubview_positioned_relativeTo_(self.button_host, AppKit.NSWindowBelow, view)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(0)
@@ -197,8 +254,15 @@ class MaterialBinder(QObject):
         if widget is not None:
             self._appearance_changed(widget)
 
+    @pyqtSlot()
+    def _button_press_changed(self):
+        button = self.sender()
+        entry = self.entries.get(id(button))
+        if entry is not None and entry["material"] == "button":
+            entry["effect"].highlight_(button.isDown())
+
     def _sync_appearance(self):
-        """Apply only cosmetic changes; they cannot move native siblings."""
+        """Refresh individual registered controls without rescanning the window."""
         if self.disposed or self._syncing or self._layout_depth or self._dirty:
             return
         keys, self._appearance_dirty = self._appearance_dirty, set()
@@ -231,7 +295,27 @@ class MaterialBinder(QObject):
         from Quartz import CATransaction
 
         self._frame_depth += 1
+        page_size = getattr(self, "_deferred_page_size", None)
+        self._deferred_page_size = None
+        # A page switch changes children, not the host surface. Qt and the
+        # sibling views still submit in this transaction. Let AppKit display
+        # them at the next refresh instead of drawing the entire window inline
+        # in the middle of the segmented control's tracking/settle animation.
+        page_frame = page_size is not None and self.window.size() == page_size
         self._frame_needs_native_display = self._dirty or bool(self._appearance_dirty)
+        if page_frame:
+            # Let AppKit commit its implicit transaction on the run loop. An
+            # outer explicit commit itself can synchronously rasterize an
+            # entire newly mounted page even without displayIfNeeded/flush.
+            previous = CATransaction.disableActions()
+            CATransaction.setDisableActions_(True)
+            try:
+                yield
+            finally:
+                CATransaction.setDisableActions_(previous)
+                self._frame_needs_native_display = False
+                self._frame_depth -= 1
+            return
         CATransaction.begin()
         CATransaction.setDisableActions_(True)
         try:
@@ -244,18 +328,30 @@ class MaterialBinder(QObject):
         finally:
             try:
                 CATransaction.commit()
-                # Canvas-only frames need the Qt backing store, but no extra
-                # synchronous native material flush. AppKit commits normally.
                 if self._frame_needs_native_display:
                     CATransaction.flush()
             finally:
                 self._frame_needs_native_display = False
+                self._frame_geometry_dirty = False
                 self._frame_depth -= 1
 
     def eventFilter(self, watched, event):
         if self.disposed:
             return False
         kind = event.type()
+        if kind in (QEvent.Type.ChildAdded, QEvent.Type.ChildRemoved, QEvent.Type.ChildPolished):
+            child = event.child()
+            # Timers, animations and separate popup windows have no material
+            # in this window. ChildPolished also catches a QWidget whose type
+            # was not yet available during its constructor's ChildAdded.
+            if (not isinstance(child, QWidget) or child.isWindow() or child.property("pressOverlay")
+                    or (kind == QEvent.Type.ChildPolished and id(child) in self.watched)):
+                return False
+        if kind in (QEvent.Type.Hide, QEvent.Type.FocusOut, QEvent.Type.UngrabMouse,
+                    QEvent.Type.WindowDeactivate, QEvent.Type.EnabledChange):
+            entry = self.entries.get(id(watched))
+            if entry is not None and entry["material"] == "button" and entry["effect"].isHighlighted():
+                entry["effect"].highlight_(False)
         if (kind == QEvent.Type.Paint and not self._syncing and not self._layout_depth):
             # Qt has settled its layouts before painting. Commit the passive
             # native geometry in this same frame, not a later zero/32ms timer.
@@ -266,11 +362,24 @@ class MaterialBinder(QObject):
                 if key in self.entries and (watched.property("nativeHUD") or isinstance(watched, QSlider)):
                     self._appearance_dirty.add(key)
                 self._sync_appearance()
-        elif (kind == QEvent.Type.DynamicPropertyChange
-              and bytes(event.propertyName()) in {
-                  b"sliderInteraction", b"sliderHighlighted", b"glassTint",
-              }):
+        elif (kind in (QEvent.Type.Move, QEvent.Type.Resize) and watched.property("stageHighlight")
+              and id(watched) in self.entries and not self.entries[id(watched)].get("hidden", True)):
+            # Only this childless lens moved within the stationary stage bar. Its
+            # clipped native frame is updated alongside the next Qt backing store.
             self._appearance_changed(watched)
+        elif kind == QEvent.Type.DynamicPropertyChange:
+            name = bytes(event.propertyName())
+            if name in (b"sliderInteraction", b"sliderHighlighted", b"glassTint", b"attentionTint", b"glassAccent",
+                        b"glassCornerRadius", b"stageLensOpen"):
+                self._appearance_changed(watched)
+            elif name in (b"glassMenuStrip", b"nativeScrollEdge", b"nativeHUD", b"motionPaintedSlider",
+                          b"stageOpticalLabel", b"glassControl", b"stageHighlight", b"sliderPanel",
+                          b"pressOverlay", b"nativeStageTabs"):
+                self.schedule()
+            # Qt changes private stylesheet/font cache properties as it paints
+            # a popup. They do not invalidate the main window's materials.
+        elif kind == QEvent.Type.EnabledChange and isinstance(watched, QSlider) and hasattr(watched, "_glass_thumb_rect"):
+            self.schedule()
         elif kind == QEvent.Type.EnabledChange and id(watched) in self.entries:
             self._appearance_changed(watched)
         elif kind in _EVENTS:
@@ -287,13 +396,19 @@ class MaterialBinder(QObject):
             self.window.setUpdatesEnabled(False)
         self._layout_depth += 1
 
-    def end_layout(self):
+    def end_layout(self, *, defer_sync=False):
         self._layout_depth -= 1
         if self._layout_depth or self._settling_layout:
             return
         restore_updates = self._restore_updates
         self._settling_layout = True
         try:
+            if defer_sync and restore_updates:
+                # A stage change already invalidated the stacked page. Let Qt
+                # deliver its new layout and bind the glass on that first paint.
+                self._dirty = True
+                self._deferred_page_size = self.window.size()
+                return
             QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
             for widget in (self.window, *self.window.findChildren(QWidget)):
                 if widget.window() is self.window and widget.isVisibleTo(self.window) and widget.layout():
@@ -369,6 +484,15 @@ class MaterialBinder(QObject):
             self.workspace_observer = None
         for key in tuple(self.entries):
             self._remove(key)
+        for layer in (
+            getattr(self, "button_host", None),
+            getattr(self, "scroll_glass_host", None),
+            getattr(self, "glass_container", None),
+            getattr(self, "panel_host", None),
+        ):
+            if layer is not None:
+                layer.removeFromSuperview()
+        self.button_host = self.scroll_glass_host = self.glass_container = self.glass_host = self.panel_host = None
         # Detach while Qt's content NSView and widget tree still exist, rather
         # than waiting for SIP's interpreter-exit object walk.
         if hasattr(self, "window"):
@@ -380,6 +504,7 @@ class MaterialBinder(QObject):
                 # not explicitly close the window before deleting its wrapper.
                 pass
         self.view = self.container = None
+        self.watched.clear()
 
     def _remove(self, key, *, widget_destroyed=False):
         self._appearance_dirty.discard(key)
@@ -392,7 +517,7 @@ class MaterialBinder(QObject):
                 except RuntimeError:
                     pass
         if widget_destroyed:
-            self.watched.discard(key)
+            self.watched.pop(key, None)
 
     @pyqtSlot(QObject)
     def _widget_destroyed(self, widget):
@@ -405,6 +530,8 @@ class MaterialBinder(QObject):
 
     @staticmethod
     def _mark(widget, active):
+        if not active and widget.property("nativeGlassButton"):
+            widget.setProperty("nativeGlassButton", False)
         if widget.property("nativeMaterial") != active:
             widget.setProperty("nativeMaterial", active)
             widget.style().unpolish(widget)
@@ -438,23 +565,70 @@ class MaterialBinder(QObject):
             0 if container.isFlipped() else A.NSViewMinYMargin
         )
         wrapper.setWantsLayer_(True)
+        if hasattr(wrapper, "setClipsToBounds_"):
+            wrapper.setClipsToBounds_(True)
         wrapper.layer().setMasksToBounds_(True)
+        if role == "scrubber-thumb":
+            wrapper.setAccessibilityElement_(False)
         if role == "hud":
             fallback = A.NSVisualEffectMaterialHUDWindow
         elif role == "menu-strip":
             fallback = A.NSVisualEffectMaterialMenu
-        elif role in {"control", "slider-thumb"}:
+        elif role in {"control", "slider-thumb", "scrubber-thumb"}:
             fallback = A.NSVisualEffectMaterialPopover
         elif role == "scroll-edge" or widget.objectName() in _HEADER_NAMES:
             fallback = A.NSVisualEffectMaterialHeaderView
         else:
             fallback = A.NSVisualEffectMaterialSidebar
-        effect, material, _ = make_material(A, ((0, 0), (0, 0)), fallback)
-        use_glass = material == "clear"
+        if (role == "control" and isinstance(widget, (QPushButton, QToolButton))
+                and hasattr(A, "NSBezelStyleGlass") and hasattr(A, "NSGlassEffectView")
+                and native_control_design()):
+            # A sibling glass view cannot receive the mouse events that Qt handles.
+            # Use the system button bezel and drive its public highlight state
+            # from the same Qt button that owns keyboard focus, tracking and AX.
+            effect = A.NSButton.buttonWithTitle_target_action_("", None, None)
+            effect.setBezelStyle_(A.NSBezelStyleGlass)
+            if hasattr(effect, "setBorderShape_") and hasattr(A, "NSControlBorderShapeCapsule"):
+                override = _finite_property(widget, "glassCornerRadius", None)
+                shape = (A.NSControlBorderShapeRoundedRectangle
+                         if override is not None and override < 12.0
+                         else A.NSControlBorderShapeCapsule)
+                effect.setBorderShape_(shape)
+            effect.setRefusesFirstResponder_(True)
+            effect.setFocusRingType_(A.NSFocusRingTypeNone)
+            effect.setAccessibilityElement_(False)
+            effect.highlight_(widget.isDown())
+            material = "button"
+        elif role == "scroll-edge":
+            # Scroll-edge fades must be borderless blur strips. NSGlassEffectView
+            # renders a bright specular rim along cornerRadius=0 edges, creating
+            # a sharp horizontal white bar above the first scrolled control.
+            effect = A.NSVisualEffectView.alloc().initWithFrame_(((0, 0), (0, 0)))
+            effect.setMaterial_(fallback)
+            effect.setBlendingMode_(A.NSVisualEffectBlendingModeWithinWindow)
+            effect.setState_(A.NSVisualEffectStateFollowsWindowActiveState)
+            material = "visualEffect"
+        else:
+            # Floating cards and menus use Regular Liquid Glass for deep
+            # refraction & legibility; background panels and lenses use Clear
+            # so sibling controls sit cleanly on top without fogging.
+            use_regular = (
+                role == "menu-strip"
+                or widget.objectName() == "rubberDockCard"
+            )
+            effect, material, _ = make_material(A, ((0, 0), (0, 0)), fallback, regular=use_regular)
+        use_glass = material in {"button", "clear", "regular"}
         effect.setWantsLayer_(True)
         if not use_glass and role != "scroll-edge":
             effect.layer().setBorderWidth_(1.0)
+        if role == "scrubber-thumb":
+            effect.setAccessibilityElement_(False)
         wrapper.addSubview_(effect)
+        glaze = None
+        if not use_glass and role in {"panel", "control", "menu-strip"}:
+            from .workflow_glass import native_surface_glaze
+
+            glaze = native_surface_glaze(effect, lens=bool(widget.property("stageHighlight")))
         scroll_mask = None
         if role == "scroll-edge":
             from Quartz import CAGradientLayer, CGColorCreateGenericRGB
@@ -504,9 +678,23 @@ class MaterialBinder(QObject):
                 effect.setContentView_(native_text_host)
             else:
                 effect.addSubview_(native_text_host)
-        container.addSubview_positioned_relativeTo_(
-            wrapper, A.NSWindowAbove if role in {"hud", "scroll-edge"} else A.NSWindowBelow, reference
-        )
+        if role in {"hud", "scroll-edge", "scrubber-thumb"} or container is not self.container:
+            container.addSubview_positioned_relativeTo_(
+                wrapper, A.NSWindowAbove if role in {"hud", "scroll-edge", "scrubber-thumb"} else A.NSWindowBelow, reference
+            )
+        elif role == "panel" and getattr(self, "panel_host", None) is not None:
+            self.panel_host.addSubview_(wrapper)
+        elif material == "button" and getattr(self, "button_host", None) is not None:
+            self.button_host.addSubview_(wrapper)
+        elif (
+            getattr(self, "scroll_glass_host", None) is not None
+            and self._in_scroll_area(widget)
+        ):
+            self.scroll_glass_host.addSubview_(wrapper)
+        elif getattr(self, "glass_host", None) is not None:
+            self.glass_host.addSubview_(wrapper)
+        else:
+            container.addSubview_positioned_relativeTo_(wrapper, A.NSWindowBelow, reference)
         # Dynamic QSS selectors need one polish after this property is installed.
         if role != "scroll-edge":
             self._mark(widget, True)
@@ -516,12 +704,21 @@ class MaterialBinder(QObject):
             wrapper=wrapper,
             effect=effect,
             glass=use_glass, material=material,
-            tint=tint_view,
+            tint=tint_view, glaze=glaze,
             gradient=gradient,
             native_text=native_text,
             native_text_host=native_text_host,
             scroll_mask=scroll_mask,
         )
+
+    @staticmethod
+    def _in_scroll_area(widget):
+        ancestor = widget.parentWidget()
+        while ancestor is not None:
+            if isinstance(ancestor, QScrollArea):
+                return True
+            ancestor = ancestor.parentWidget()
+        return False
 
     def _to_native(self, rectangle, container):
         bounds = self.view.bounds()
@@ -539,10 +736,15 @@ class MaterialBinder(QObject):
         role = entry["role"]
         if role != "scroll-edge":
             self._mark(widget, True)
+        native_button = entry["material"] == "button"
+        if native_button and not widget.property("nativeGlassButton"):
+            widget.setProperty("nativeGlassButton", True)
         if appearance_only and entry.get("hidden", True):
             return
         part = None
-        if entry["role"] == "slider-thumb":
+        if role == "scrubber-thumb":
+            part = widget._glass_thumb_rect().toAlignedRect()
+        elif role == "slider-thumb":
             option = QStyleOptionSlider()
             widget.initStyleOption(option)
             part = widget.style().subControlRect(
@@ -551,7 +753,7 @@ class MaterialBinder(QObject):
             )
         geometry = (
             None if role == "scroll-edge" and self._reduce_transparency
-            else _visible_rect(widget, self.window, part)
+            else _visible_rect(widget, self.window, part, optical_margin=2 if native_button else 0)
         )
         if geometry is None:
             if entry.get("hidden") is not True:
@@ -563,7 +765,7 @@ class MaterialBinder(QObject):
                  (full.size.width, full.size.height))
         radius = (
             full.size.height / 2
-            if entry["role"] in {"control", "slider-thumb"}
+            if role in {"control", "slider-thumb", "scrubber-thumb"}
             else (0 if role == "scroll-edge" else 10 if role == "hud" else
                   17 if widget.objectName() == "workflowStages" else
                   12 if role == "menu-strip" or widget.objectName() in _HEADER_NAMES else 16)
@@ -584,10 +786,21 @@ class MaterialBinder(QObject):
                 or ((actual_full.origin.x, actual_full.origin.y),
                     (actual_full.size.width, actual_full.size.height)) != frame
             )
-        if geometry_changed:
+        # The compositor owns the travelling lens until its final displayed
+        # transform is exchanged for the matching resting view geometry.
+        if geometry_changed and not entry.get("stage_lens_anchor"):
+            self._frame_geometry_dirty = True
             wrapper.setFrame_(clip)
             effect.setFrame_(frame)
-            set_material_radius(effect, entry["material"], radius)
+            if native_button:
+                height = full.size.height
+                size = (self.api.NSControlSizeSmall if height < 23 else self.api.NSControlSizeRegular
+                        if height < 33 else self.api.NSControlSizeLarge)
+                effect.setControlSize_(size)
+            else:
+                set_material_radius(effect, entry["material"], radius)
+            if entry["glaze"] is not None:
+                entry["glaze"].setCornerRadius_(radius)
             if entry["tint"] is not None:
                 entry["tint"].setFrame_(effect.bounds())
                 entry["tint"].layer().setCornerRadius_(radius)
@@ -603,25 +816,41 @@ class MaterialBinder(QObject):
             isinstance(widget, (QPushButton, QToolButton))
             and (name in {"primary", "reviewPrimary"} or widget.isChecked())
         )
-        tint_name = widget.property("glassTint")
+        tint_name = widget.property("attentionTint") or widget.property("glassTint")
         custom_accent = widget.property("glassAccent")
         accent = self._clear_accent if entry["glass"] else WORKFLOW_ACCENT
+        lens_open = bool(widget.property("stageLensOpen")) if widget.property("stageHighlight") else False
+        if widget.property("stageHighlight"):
+            accent = self._stage_accent
         solid = self._reduce_transparency or self._increase_contrast
+        scrubber_frost = (
+            widget._glass_rest_frost()
+            if role == "scrubber-thumb" and hasattr(widget, "_glass_rest_frost") and widget.isEnabled()
+            else 0.0
+        )
         appearance = (slider_panel, interaction, selected, widget.isEnabled(), tint_name, custom_accent, accent,
-                      solid, self._increase_contrast)
+                      solid, self._increase_contrast, lens_open, scrubber_frost)
         appearance_changed = appearance != entry.get("appearance_state")
         if appearance_changed:
-            if role != "scroll-edge":
+            if entry["glaze"] is not None:
+                entry["glaze"].setHidden_(solid or not widget.isEnabled())
+            if role != "scroll-edge" and not native_button:
                 backing = self.api.NSColor.clearColor()
                 if solid:
                     backing = (self.api.NSColor.blackColor() if role == "hud"
                                else self.api.NSColor.windowBackgroundColor())
+                elif role == "scrubber-thumb" and not entry["glass"] and scrubber_frost > 0.01:
+                    backing = self.api.NSColor.whiteColor().colorWithAlphaComponent_(0.92 * scrubber_frost)
                 effect.layer().setBackgroundColor_(backing.CGColor())
             tint = None
             if widget.isEnabled():
-                if tint_name or selected:
+                if role == "scrubber-thumb" and not solid and scrubber_frost > 0.01:
+                    tint = self.api.NSColor.whiteColor().colorWithAlphaComponent_(0.94 * scrubber_frost)
+                elif tint_name or selected:
                     color = QColor(tint_name or custom_accent or accent)
                     red, green, blue, alpha = color.getRgbF()
+                    if lens_open and not solid:
+                        alpha *= 0.28
                     if custom_accent and not tint_name:
                         # The repair editor supplies its own translucent amber selection.
                         alpha = 0.68 if self._increase_contrast else 0.34
@@ -630,7 +859,10 @@ class MaterialBinder(QObject):
                     )
                 elif slider_panel and interaction > 0:
                     tint = self.api.NSColor.whiteColor().colorWithAlphaComponent_(0.045 * interaction)
-            if entry["glass"] and entry["role"] != "hud":
+            if native_button:
+                effect.setEnabled_(widget.isEnabled())
+                effect.setBezelColor_(tint)
+            elif entry["glass"] and entry["role"] != "hud":
                 effect.setTintColor_(tint)
             elif entry["role"] == "slider-thumb":
                 fill = self.api.NSColor.whiteColor().colorWithAlphaComponent_(
@@ -704,7 +936,9 @@ class MaterialBinder(QObject):
             self._increase_contrast = bool(workspace.accessibilityDisplayShouldIncreaseContrast())
             # Clear glass darkens its tint in Dark Aqua and brightens it in Aqua.
             # Both recipes render close to the opaque workflow accent.
-            self._clear_accent = "#ec594b" if system_dark() else "#cf392d"
+            dark = system_dark()
+            self._clear_accent = "#d54a3a" if dark else "#bb3326"
+            self._stage_accent = "#a23e2e" if dark else "#ecc4b3"
             base = getattr(self.window, "_native_glass", None)
             if base is not None:
                 # A system preference change reaches the observer even if the Qt
@@ -714,8 +948,23 @@ class MaterialBinder(QObject):
                 native_window = self.view.window()
                 if native_window is not None and native_window.backgroundColor() != backing:
                     native_window.setBackgroundColor_(backing)
+            # The foreground lens samples the rail actually drawn by Qt. Let Qt
+            # draw its accessible thumb whenever the physical glass is unavailable.
+            use_scrubber_glass = (not self._reduce_transparency and not self._increase_contrast
+                                  and hasattr(A, "NSGlassEffectView") and hasattr(A, "NSGlassEffectViewStyleClear"))
+            if self.container is not None:
+                bounds = self.container.bounds()
+                for layer in (
+                    getattr(self, "panel_host", None),
+                    getattr(self, "glass_container", None),
+                    getattr(self, "scroll_glass_host", None),
+                    getattr(self, "button_host", None),
+                ):
+                    if layer is not None and layer.frame() != bounds:
+                        layer.setFrame_(bounds)
+                        self._frame_geometry_dirty = True
             widgets = [widget for widget in (self.window, *self.window.findChildren(QWidget))
-                       if widget.window() is self.window]
+                       if widget.window() is self.window and not widget.property("pressOverlay")]
             active = set()
             for widget in widgets:
                 key = id(widget)
@@ -723,27 +972,43 @@ class MaterialBinder(QObject):
                     widget.installEventFilter(self)
                     widget.setProperty("_pureRgbMaterialKey", key)
                     widget.destroyed.connect(self._widget_destroyed)
-                    if isinstance(widget, (QPushButton, QToolButton)):
+                    if isinstance(widget, (QPushButton, QToolButton)) and not widget.property("stageOpticalLabel"):
                         widget.toggled.connect(self._button_toggled)
-                    self.watched.add(key)
+                        widget.pressed.connect(self._button_press_changed)
+                        widget.released.connect(self._button_press_changed)
+                    self.watched[key] = widget
                 role = _role(widget)
+                if (role is None and use_scrubber_glass and isinstance(widget, QSlider)
+                        and widget.isEnabled() and hasattr(widget, "_glass_thumb_rect")):
+                    role = "scrubber-thumb"
                 if role is None:
                     continue
                 active.add(key)
                 if key not in self.entries:
-                    if not widget.isVisibleTo(self.window):
+                    # isVisibleTo() also includes every row far below the
+                    # scroll viewport. Allocate native effects only on first
+                    # exposure; a scroll/move already schedules this same pass.
+                    if _visible_rect(widget, self.window) is None:
                         continue
                     self.entries[key] = self._create(widget, role)
                 self._update(self.entries[key])
             for key in set(self.entries) - active:
                 self._remove(key)
+            for widget in widgets:
+                optics = getattr(widget, "_stage_lens_optics", None)
+                if optics is not None and hasattr(optics, "sync_native_geometry"):
+                    optics.sync_native_geometry(self)
             self.report.update(
                 attached=True,
                 target_count=len(self.entries),
                 glass_capsules=sum(entry["glass"] for entry in self.entries.values()),
+                glass_container=self.glass_container is not None,
+                regular_glass_surfaces=sum(entry["material"] == "regular" for entry in self.entries.values()),
+                clear_glass_surfaces=sum(entry["material"] == "clear" for entry in self.entries.values()),
                 visual_effect_panels=sum(
                     not entry["glass"] for entry in self.entries.values()
                 ),
+                native_glass_buttons=sum(entry["material"] == "button" for entry in self.entries.values()),
                 input_capture=False,
                 native_resize_observers=len(self.native_observers),
                 clipping="Qt ancestor and viewport intersections; full capsule geometry retained",
@@ -762,7 +1027,7 @@ class MaterialBinder(QObject):
 
 
 @contextmanager
-def stable_material_layout(window):
+def stable_material_layout(window, *, defer_sync=False):
     """Commit a page's Qt layout and passive glass as one visible update."""
     binder = getattr(window, "_workflow_material_binder", None)
     if binder is None or binder.disposed:
@@ -775,7 +1040,7 @@ def stable_material_layout(window):
     try:
         yield
     finally:
-        binder.end_layout()
+        binder.end_layout(defer_sync=defer_sync)
 
 
 def material_frame_event(window, event, dispatch):

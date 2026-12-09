@@ -74,6 +74,11 @@ def _suggestions(source, roi, policy):
     cert = certificate_for(source)
 
     def detect():
+        # Preserve the certified immutable source object whenever it is already
+        # contiguous and read-only; taking .view() breaks certificate_for() and
+        # forces serial 1-core execution plus repeated full-source SHA-256 scans.
+        if source.flags.c_contiguous and not source.flags.writeable:
+            return detect_automatic_avoidance(source, roi, policy)
         readonly = np.ascontiguousarray(source).view()
         readonly.setflags(write=False)
         return detect_automatic_avoidance(readonly, roi, policy)

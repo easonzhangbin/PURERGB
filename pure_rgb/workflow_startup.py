@@ -66,15 +66,15 @@ def inspect_workspace(path):
         return WorkspaceSummary(path, True)
 
 
-def ask_restore(summary):
-    """Present the decision before a splash or workspace/RAW is opened."""
+def ask_restore(summary, *, parent=None):
+    """Present the restore decision centered over the launched window (or standalone)."""
     from PyQt6.QtCore import QSize, Qt
     from PyQt6.QtWidgets import QMessageBox
 
     from .branding import application_icon
     from .workflow_glass import GlassMessageBox, stylesheet
 
-    box = GlassMessageBox()
+    box = GlassMessageBox(parent)
     # A native NSAlert before the first main window can leave that window
     # off screen. Keep the decision and its keyboard handling inside Qt.
     box.setOption(QMessageBox.Option.DontUseNativeDialog)
@@ -108,8 +108,13 @@ def ask_restore(summary):
             border:2px solid palette(highlight);
         }
     """)
-    box.exec()
-    answer = box.standardButton(box.clickedButton())
+    try:
+        box.exec()
+        answer = box.standardButton(box.clickedButton())
+    finally:
+        box.hide()
+        box.setParent(None)
+        box.deleteLater()
     if answer == QMessageBox.StandardButton.Yes:
         return True
     if answer == QMessageBox.StandardButton.No:
@@ -157,3 +162,51 @@ def choose_workspace(root, *, explicit_workspace=None, ready_report=None, ask=as
         project = root / "outputs/ui-projects" / ("v35-" + uuid.uuid4().hex[:10])
     result["workspace"] = str(project)
     return StartupChoice(project, result)
+
+
+@dataclass(frozen=True)
+class StartupPlan:
+    initial_project: Path
+    preferences: dict | None
+    restore_candidate: WorkspaceSummary | None = None
+    is_provisional_blank: bool = False
+
+
+def plan_startup_workspace(root, *, explicit_workspace=None, ready_report=None):
+    """Inspect saved state without blocking startup with a pre-launch dialog.
+
+    When a previous task exists, returns a fresh blank project so the main
+    window and splash animation can launch immediately, followed by the
+    restore prompt centered over the live window.
+    """
+    root = Path(root)
+    if explicit_workspace is not None:
+        return StartupPlan(Path(explicit_workspace), None)
+    if ready_report is not None:
+        return StartupPlan(Path(tempfile.mkdtemp(prefix="purergb-ready-")) / "project", None)
+    path = root / "outputs/workflow-ui-state/preferences.json"
+    try:
+        preferences = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, UnicodeError, ValueError):
+        preferences = {}
+    if not isinstance(preferences, dict):
+        preferences = {}
+    previous_path = _existing_path(preferences.get("workspace"))
+    previous = inspect_workspace(previous_path) if previous_path else None
+    candidate = previous if previous and previous.has_task else None
+    if candidate is None:
+        last_task_path = _existing_path(preferences.get("last_task_workspace"))
+        remembered = (previous if previous and last_task_path == previous.path else
+                      inspect_workspace(last_task_path) if last_task_path else None)
+        candidate = remembered if remembered and remembered.has_task else None
+    result = dict(preferences)
+    if candidate is not None:
+        result["last_task_workspace"] = str(candidate.path)
+        blank = root / "outputs/ui-projects" / ("v35-" + uuid.uuid4().hex[:10])
+        return StartupPlan(blank, result, restore_candidate=candidate, is_provisional_blank=True)
+    if previous is not None:
+        project = previous.path
+    else:
+        project = root / "outputs/ui-projects" / ("v35-" + uuid.uuid4().hex[:10])
+    result["workspace"] = str(project)
+    return StartupPlan(project, result)

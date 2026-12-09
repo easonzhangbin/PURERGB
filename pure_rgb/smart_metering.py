@@ -33,16 +33,24 @@ def _selection(shape, roi, document):
     if not any(document[key] for key in ("include", "exclude", "excluded_rois")):
         return None
     x0, y0, x1, y1 = roi
-    support = build_metering_mask(
-        shape, roi, include=document["include"], exclude=document["exclude"]
-    ).mask.copy()
+    has_shapes = bool(document["include"] or document["exclude"])
+    if has_shapes:
+        support = build_metering_mask(
+            shape, roi, include=document["include"], exclude=document["exclude"]
+        ).mask.copy()
+    else:
+        support = np.ones((y1 - y0, x1 - x0), dtype=np.bool_)
     padding = document["padding"]
+    clipped_any = False
     for box in document["excluded_rois"]:
         left, top, right, bottom = _rectangle(box, shape, "排除区域")
         left, top = max(x0, left - padding), max(y0, top - padding)
         right, bottom = min(x1, right + padding), min(y1, bottom + padding)
         if left < right and top < bottom:
             support[top - y0 : bottom - y0, left - x0 : right - x0] = False
+            clipped_any = True
+    if not has_shapes:
+        return support if clipped_any else None
     return None if support.all() else support
 
 
@@ -143,28 +151,31 @@ def _masked_window(source, config, roi, support, min_fraction):
         block = 1
     rows, cols = height // block, width // block
     h, w = rows * block, cols * block
+    area = block**2
     cells = support[:h, :w].reshape(rows, block, cols, block)
-    full = cells.all(axis=(1, 3))
-    mixed = cells.any(axis=(1, 3)) & ~full
+    counts = cells.sum(axis=3, dtype=np.uint16).sum(axis=1, dtype=np.uint32)
+    full = counts == area
+    mixed = (counts > 0) & ~full
     mixed_count = int(mixed.sum())
-    edge_pixels = mixed.repeat(block, axis=0).repeat(block, axis=1) & support[:h, :w]
-    edge_count = int(edge_pixels.sum())
-    selected = int(full.sum()) * block**2 + edge_count
+    edge_count = int(counts[mixed].sum())
+    selected = int(full.sum()) * area + edge_count
     fraction = selected / (height * width)
     if (
         fraction < min_fraction
-        or selected < EXPOSURE_CONSTANTS["neutral_axis_min_pixels"] * block**2
+        or selected < EXPOSURE_CONSTANTS["neutral_axis_min_pixels"] * area
     ):
         raise ValueError("智能分区保留的有效采样不足，请扩大测量范围或缩小排除区。")
-    # A raw NaN outside the mask may be present in a discarded block. It must
-    # neither vote nor cause this measurement to fail.
-    for start in range(0, h, 256):
-        stop = min(start + 256, h)
-        if (
-            (~np.isfinite(image[start:stop, :w]).all(axis=2)) & support[start:stop, :w]
-        ).any():
-            raise ValueError("智能分区保留的采样含无效数值，请核对来源或排除区。")
     certificate = certificate_for(source)
+    # A raw NaN outside the mask may be present in a discarded block. It must
+    # neither vote nor cause this measurement to fail. Certified sources are
+    # already verified finite across every pixel.
+    if certificate is None:
+        for start in range(0, h, 256):
+            stop = min(start + 256, h)
+            if (
+                (~np.isfinite(image[start:stop, :w]).all(axis=2)) & support[start:stop, :w]
+            ).any():
+                raise ValueError("智能分区保留的采样含无效数值，请核对来源或排除区。")
     grid = (
         certificate.prefilter_grid(roi)
         if certificate is not None
@@ -173,9 +184,15 @@ def _masked_window(source, config, roi, support, min_fraction):
     complete = grid[full]
     process = original_config(config, roi, source.shape).process
     unmix = norm.effective_crosstalk_matrix(process, process.process_mode)
-    area = block**2
     if edge_count:
-        edge = norm.to_log_density(image[:h, :w][edge_pixels].reshape(-1, 1, 3))
+        # Extract boundary pixels only from mixed cells without materializing a
+        # full-resolution boolean mask or scanning discarded interior blocks.
+        edge_parts = [
+            image[mr * block : (mr + 1) * block, mc * block : (mc + 1) * block][cells[mr, :, mc, :]]
+            for mr, mc in np.argwhere(mixed)
+        ]
+        edge_raw = np.concatenate(edge_parts, axis=0)
+        edge = norm.to_log_density(edge_raw.reshape(-1, 1, 3))
         samples = np.concatenate((complete, edge[:, 0, :]))
         samples = norm.unmix_log_image(samples[:, None, :], unmix)[:, 0, :]
         weights = np.ones(len(samples), dtype=np.int64)

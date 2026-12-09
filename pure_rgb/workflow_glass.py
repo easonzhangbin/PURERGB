@@ -4,7 +4,7 @@ from functools import partial
 import sys
 import weakref
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRectF, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFontMetrics
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -134,7 +134,34 @@ def native_slider_highlight(frame):
     return gradient
 
 
+def native_surface_glaze(effect, *, lens=False):
+    """A stationary optical rim composited over an existing material, beneath its Qt label."""
+    from Quartz import CAGradientLayer, CGColorCreateGenericRGB
+
+    glaze = CAGradientLayer.layer()
+    glaze.setFrame_(effect.bounds())
+    glaze.setAutoresizingMask_(18)
+    glaze.setStartPoint_((0.14, 1.0))
+    glaze.setEndPoint_((0.86, 0.0))
+    glaze.setLocations_((0, 0.17, 0.50, 0.82, 1))
+    glaze.setColors_([
+        CGColorCreateGenericRGB(1, 1, 1, 0.38 if lens else 0.15),
+        CGColorCreateGenericRGB(.87, .93, 1, 0.12 if lens else 0.05),
+        CGColorCreateGenericRGB(1, 1, 1, 0),
+        CGColorCreateGenericRGB(.08, .11, .16, 0.15 if lens else 0.06),
+        CGColorCreateGenericRGB(.92, .96, 1, 0.26 if lens else 0.13),
+    ])
+    glaze.setBorderWidth_(0.8)
+    glaze.setBorderColor_(CGColorCreateGenericRGB(1, 1, 1, 0.40 if lens else 0.19))
+    effect.setWantsLayer_(True)
+    effect.layer().addSublayer_(glaze)
+    return glaze
+
+
 def prepare_glass(window):
+    from .liquid_press import install_press_feedback
+
+    install_press_feedback()
     if sys.platform == "darwin" and QApplication.platformName() == "cocoa":
         window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
@@ -215,6 +242,53 @@ def attach_glass(window, *, base="under", veil=None):
         return {**result, "reason": str(error)}
 
 
+def _attach_picker_in_host(popup, ns_window, api):
+    """Place regular glass above the actual Qt scene, under the popup's labels."""
+    if not hasattr(api, "NSGlassEffectView") or not hasattr(api, "NSGlassEffectViewStyleRegular"):
+        return None
+    import objc
+    from .workflow_materials import _native_types
+    from .workflow_ultrathin import make_material
+
+    host = popup.combo.window()
+    offset = host.mapFromGlobal(popup.mapToGlobal(QPoint()))
+    full = popup.glass_regions(1.)[1][0].translated(offset.x(), offset.y())
+    if not host.isVisible() or not QRectF(host.rect()).contains(full):
+        # An AppKit child view cannot sample pixels outside its own window.
+        return None
+    native_host = objc.objc_object(c_void_p=int(host.winId()))
+    if native_host.window() is None:
+        return None
+    # Place the popup's glass in the window container above Qt's content view
+    # AND above foreground sibling overlays (scrubber-thumb lenses, optical
+    # labels) so sliders behind an open dropdown never bleed through it.
+    parent_view = native_host.superview() or native_host
+    frame = ((0, 0), (0, 0))
+    effect, material, reason = make_material(api, frame, api.NSVisualEffectMaterialMenu, regular=True)
+    if material != "regular":
+        return None
+    wrapper = _native_types(api).alloc().initWithFrame_(frame)
+    wrapper.setAccessibilityElement_(False)
+    effect.setAccessibilityElement_(False)
+    wrapper.addSubview_(effect)
+    # Only the labels and their native Qt input surface live in the transient
+    # window. The material must sample the controls in their own compositor.
+    parent_view.addSubview_positioned_relativeTo_(wrapper, api.NSWindowAbove, None)
+    popup._popup_glass = dict(effect=wrapper, surface=effect, material=material,
+                              host=host, native_host=native_host, parent_view=parent_view)
+    try:
+        ns_window.setOpaque_(False)
+        ns_window.setBackgroundColor_(api.NSColor.clearColor())
+        sync_popup_materials(popup)
+    except Exception:
+        detach_popup_glass(popup)
+        raise
+    return dict(mode="native-popup-glass", attached=True, material=material,
+                native_class=str(effect.className()), window_number=int(ns_window.windowNumber()),
+                base_material="menu", swiftui_reason=reason, content_view_swapped=False,
+                corner_radius=popup.glass_regions()[1][1])
+
+
 def attach_popup_glass(popup, *, base="menu"):
     """Frost a borderless Qt popup (combo container, menu) behind its content.
 
@@ -247,6 +321,14 @@ def attach_popup_glass(popup, *, base="menu"):
             "menu": NSVisualEffectMaterialMenu,
             "popover": NSVisualEffectMaterialPopover,
         }
+        workspace = AppKit.NSWorkspace.sharedWorkspace()
+        solid = (workspace.accessibilityDisplayShouldReduceTransparency()
+                 or workspace.accessibilityDisplayShouldIncreaseContrast())
+        picker = hasattr(popup, "glass_regions")
+        if picker and not solid:
+            native = _attach_picker_in_host(popup, ns_window, AppKit)
+            if native is not None:
+                return native
         frame = view.frame()
         from .workflow_ultrathin import make_material, set_material_radius
         local_frame = ((0, 0), (frame.size.width, frame.size.height))
@@ -254,23 +336,26 @@ def attach_popup_glass(popup, *, base="menu"):
         # drawing order for NSGlassEffectView.contentView, not arbitrary children.
         backdrop = AppKit.NSView.alloc().initWithFrame_(local_frame)
         backdrop.setAutoresizingMask_(18)
-        effect, material, reason = make_material(
-            AppKit, local_frame, materials.get(base, NSVisualEffectMaterialMenu), behind=True)
-        effect.setAutoresizingMask_(18)
+        if picker:
+            # The trigger already owns glass in the parent window. Frost only
+            # the revealed list with behind-window vibrancy when it overflows
+            # the host window bounds.
+            effect = AppKit.NSVisualEffectView.alloc().initWithFrame_(((0, 0), (0, 0)))
+            effect.setMaterial_(NSVisualEffectMaterialMenu)
+            effect.setBlendingMode_(AppKit.NSVisualEffectBlendingModeBehindWindow)
+            effect.setState_(AppKit.NSVisualEffectStateActive)
+            material, reason = "visualEffect", None
+        else:
+            effect, material, reason = make_material(
+                AppKit, local_frame, materials.get(base, NSVisualEffectMaterialMenu), behind=True, regular=True)
+            effect.setAutoresizingMask_(18)
         set_material_radius(effect, material, MENU_RADIUS)
         backdrop.addSubview_(effect)
-        surfaces = [effect]
-        if hasattr(popup, "glass_regions"):
-            second, _, _ = make_material(AppKit, local_frame, AppKit.NSVisualEffectMaterialMenu, behind=True)
-            backdrop.addSubview_(second)
-            surfaces.append(second)
-        workspace = AppKit.NSWorkspace.sharedWorkspace()
-        solid = (workspace.accessibilityDisplayShouldReduceTransparency()
-                 or workspace.accessibilityDisplayShouldIncreaseContrast())
         if solid:
-            for surface in surfaces:
-                surface.setWantsLayer_(True)
-                surface.layer().setBackgroundColor_(NSColor.windowBackgroundColor().CGColor())
+            effect.setWantsLayer_(True)
+            effect.layer().setBackgroundColor_(NSColor.windowBackgroundColor().CGColor())
+        elif not picker and material not in {"regular", "clear"}:
+            native_surface_glaze(effect).setCornerRadius_(MENU_RADIUS)
         container = view.superview()
         swapped = container is None
         if swapped:
@@ -282,7 +367,7 @@ def attach_popup_glass(popup, *, base="menu"):
         ns_window.setOpaque_(False)
         ns_window.setBackgroundColor_(NSColor.clearColor())
         popup._popup_glass = dict(
-            effect=backdrop, surfaces=surfaces, material=material, view=view, window=ns_window, swapped=swapped
+            effect=backdrop, surface=effect, material=material, view=view, window=ns_window, swapped=swapped
         )
         sync_popup_materials(popup)
         return dict(
@@ -301,24 +386,39 @@ def attach_popup_glass(popup, *, base="menu"):
 
 
 def sync_popup_materials(popup):
-    """Follow the spring trigger and list without frosting their transparent gutters."""
+    """Frost only the visible list. Its real trigger stays in the main window."""
     state = getattr(popup, "_popup_glass", None)
     if not state or not hasattr(popup, "glass_regions"):
         return
-    regions = popup.glass_regions()
-    if state.get("regions") == regions:
+    region = popup.glass_regions()[1]
+    host = state.get("host")
+    if host is not None:
+        offset = host.mapFromGlobal(popup.mapToGlobal(QPoint()))
+        rect, radius, alpha = region
+        region = (rect.translated(offset.x(), offset.y()), radius, alpha)
+    if state.get("menu_region") == region:
         return
-    state["regions"] = regions
+    state["menu_region"] = region
     from .workflow_ultrathin import set_material_radius
     from Quartz import CATransaction
     CATransaction.begin()
     CATransaction.setDisableActions_(True)
     try:
-        for effect, (rect, radius, alpha) in zip(state["surfaces"], regions):
+        rect, radius, alpha = region
+        effect = state["surface"]
+        if host is not None:
+            native_host = state["native_host"]
+            parent = state.get("parent_view") or native_host
+            y = rect.y() if native_host.isFlipped() else native_host.bounds().size.height - rect.bottom()
+            local_frame = ((rect.x(), y), (rect.width(), rect.height()))
+            frame = local_frame if parent is native_host else native_host.convertRect_toView_(local_frame, parent)
+            state["effect"].setFrame_(frame)
+            effect.setFrame_(state["effect"].bounds())
+        else:
             y = rect.y() if state["effect"].isFlipped() else popup.height() - rect.bottom()
             effect.setFrame_(((rect.x(), y), (rect.width(), rect.height())))
-            set_material_radius(effect, state["material"], radius)
-            effect.setAlphaValue_(alpha)
+        set_material_radius(effect, state["material"], min(radius, rect.height() * .5))
+        effect.setAlphaValue_(alpha)
     finally:
         CATransaction.commit()
 
@@ -330,6 +430,9 @@ def detach_popup_glass(popup):
         return
     popup._popup_glass = None
     try:
+        if state.get("host") is not None:
+            state["effect"].removeFromSuperview()
+            return
         effect, view, ns_window = state["effect"], state["view"], state["window"]
         if state.get("swapped"):
             if ns_window.contentView() is effect:
@@ -425,6 +528,9 @@ class GlassSurfaces(QObject):
         return None
 
     def eventFilter(self, watched, event):
+        surfaces = getattr(self, "surfaces", None)
+        if surfaces is None:
+            return False
         kind = event.type()
         if kind == QEvent.Type.ChildAdded:
             surface = event.child()
@@ -470,7 +576,12 @@ class GlassSurfaces(QObject):
     def _forget(self, surface, *_):
         # Qt may emit a transient QObject wrapper rather than the QWidget
         # originally used as the dictionary key.
-        self.surfaces.pop(surface, None)
+        surfaces = getattr(self, "surfaces", None)
+        state = surfaces.pop(surface, None) if surfaces is not None else None
+        # A destroyed Qt wrapper no longer supports attribute lookup. The
+        # host window can outlive the picker, so release its native child here.
+        if state is not None and (overlay := state.get("host_overlay")) is not None:
+            overlay.removeFromSuperview()
 
     def _shown(self, surface):
         if surface is None or sip_deleted(surface):
@@ -498,6 +609,8 @@ class GlassSurfaces(QObject):
         state["attached"] = bool(report.get("attached"))
         if state["attached"]:
             state["report"] = report
+            if report.get("mode") == "native-popup-glass":
+                state["host_overlay"] = surface._popup_glass["effect"]
             _set_native_material(surface, True)
             if state["role"] == "popup":
                 self._set_popup_content(surface, True)
@@ -516,6 +629,7 @@ class GlassSurfaces(QObject):
         if state is None or not state["attached"]:
             return
         state["attached"] = False
+        state.pop("host_overlay", None)
         _set_native_material(surface, False)
         if state["role"] == "popup":
             self._set_popup_content(surface, False)
@@ -654,6 +768,17 @@ def system_reduce_motion():
     return False
 
 
+def system_solid_material():
+    """Follow macOS preferences for opaque, higher-contrast control surfaces."""
+    if sys.platform == "darwin" and QApplication.platformName() == "cocoa":
+        from AppKit import NSWorkspace
+
+        workspace = NSWorkspace.sharedWorkspace()
+        return bool(workspace.accessibilityDisplayShouldReduceTransparency()
+                    or workspace.accessibilityDisplayShouldIncreaseContrast())
+    return False
+
+
 def stylesheet(glass=False, dark=None, *, obsidian=None):
     if obsidian is None:
         obsidian = obsidian_enabled()
@@ -661,38 +786,44 @@ def stylesheet(glass=False, dark=None, *, obsidian=None):
         dark, glass = True, False
     if dark is None:
         dark = system_dark()
-    text, muted = ("#f2ede4", "#c4c4c4") if dark else ("#1d1d1f", "#60646c")
-    background = "transparent" if glass else ("#242322" if dark else "#e8eaee")
-    panel = (
-        "rgba(38,37,36,30)"
-        if glass and dark
-        else "rgba(249,250,253,48)"
-        if glass
-        else "#2b2927"
-        if dark
-        else "#f7f8fa"
-    )
-    field = "rgba(255,255,255,22)" if dark else "#ffffff"
-    accent = "#ff8052" if dark else "#c93a18"
-    edge = "rgba(255,255,255,36)" if dark else "rgba(32,38,48,32)"
-    selected = "rgba(255,72,34,48)" if dark else "rgba(222,72,34,40)"
-    primary = f"qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #df361a,stop:0.48 {WORKFLOW_ACCENT},stop:1 #ca2415)"
-    popup = "#302f2e" if dark else "#f7f8fa"
-    slider_edge = "rgba(255,255,255,74)" if dark else "rgba(32,38,48,72)"
-    slider_hover = "rgba(255,255,255,30)" if dark else "rgba(255,255,255,235)"
+    text, muted = ("#f1f3f6", "#bcc2ca") if dark else ("#1c232c", "#4d5966")
+    background = "transparent" if glass else ("#171a1e" if dark else "#e8ecf0")
+    field = "#292e35" if dark else "#f3f6f8"
+    popup = "#252a30" if dark else "#f5f7fa"
+    edge = "#454c55" if dark else "#b9c3cc"
+    accent = "#ffac93" if dark else "#983923"
+    selected = "#4e332f" if dark else "#f4ded6"
+    slider_edge = "#737d88" if dark else "#8897a3"
+    slider_hover = "#313840" if dark else "#ffffff"
+    panel_stops = ("#30363e", "#24292f", "#202429") if dark else ("#ffffff", "#f5f7f9", "#e9eef2")
+    button_stops = ("#454c55", "#30353c", "#292e34") if dark else ("#ffffff", "#f5f7fa", "#e1e7ec")
     if obsidian:
-        text, muted = "#f0f0ef", "#b1b4bb"
-        background, panel, field, popup = "#0b0b0c", "#141517", "#1e2024", "#1a1c20"
-        edge, selected = "#34363c", "#48251f"
-        accent, slider_edge, slider_hover = "#ff946f", "#666a75", "#292c31"
-        primary = (
-            "qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            "stop:0 #b92d21,stop:0.55 #a72820,stop:1 #86241e)"
-        )
+        background, field, popup = "#0b0b0c", "#1e2024", "#1a1c20"
+        text, muted, edge = "#f0f0ef", "#b1b4bb", "#393d44"
+        selected, accent = "#482822", "#ffae91"
+        panel_stops = ("#202327", "#181a1e", "#141517")
+        button_stops = ("#34383f", "#25282e", "#1d2024")
+    if glass:
+        panel_stops = (("rgba(75,84,94,91)", "rgba(40,46,53,80)", "rgba(28,32,38,96)")
+                       if dark else ("rgba(255,255,255,190)", "rgba(248,251,253,164)", "rgba(229,236,242,176)"))
+    def finish(stops):
+        upper, face, lower = stops
+        return (f"qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {upper},"
+                f"stop:0.36 {face},stop:1 {lower})")
+
+    panel = finish(panel_stops)
+    button_face = finish(button_stops)
+    primary = finish(("#c04c37", "#ae3828", "#973125"))
+    lens_text = "#fff4ef" if dark else "#471c13"
+    lens = finish(("#a3503e", "#73372e", "#622f29") if dark else ("#ffece3", "#edc4b4", "#dba995"))
+    upper_edge = "#68717c" if dark else "#ffffff"
+    lower_edge = "#24282e" if dark else "#a5b1bc"
+    focus = "#ffbc9f" if dark else "#99401e"
     style = f"""
 QWidget {{ color:{text}; font-size:13px; }}
+QDialog {{ background:{popup}; }}
 QMainWindow, QWidget#workflowRoot {{ background:{background}; }}
-QFrame#glassPanel {{ background:{panel}; border:1px solid {edge}; border-radius:16px; }}
+QFrame#glassPanel {{ background:{panel}; border:1px solid {edge}; border-top-color:{upper_edge}; border-bottom-color:{lower_edge}; border-radius:16px; }}
 QFrame#workflowHeader, QFrame#workflowFooter {{ background:{panel}; border:1px solid {edge}; border-radius:12px; }}
 QFrame#previewToolbar {{ background:{panel}; border:1px solid {edge}; border-radius:12px; }}
 QTabWidget::pane {{ background:transparent; border:0; }}
@@ -701,23 +832,37 @@ QTabBar::tab {{ background:{field}; color:{muted}; border:1px solid {edge}; bord
 QTabBar::tab:selected {{ background:{selected}; color:{accent}; }}
 QLabel {{ background:transparent; }}
 QLabel#muted {{ color:{muted}; font-size:12px; }}
+QLabel[nativeHUD="true"] {{ background:#282e35; color:#f6f7fa; border:1px solid #66717c;
+    border-top-color:#89949e; border-radius:10px; padding:7px 12px; }}
+QLabel[nativeHUD="true"][nativeMaterial="true"] {{ background:transparent; border-color:transparent; color:transparent; }}
 QLabel#section {{ color:{text}; font-weight:600; }}
 QLabel#sliderLabel {{ color:{muted}; font-size:12px; }}
 QLabel#sliderValue {{ color:{accent}; font-size:12px; }}
-QPushButton {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgba(255,255,255,30),stop:1 rgba(255,255,255,12)); border:1px solid {edge}; border-radius:14px; padding:4px 8px; min-height:20px; }}
+QPushButton {{ background:{button_face}; border:1px solid {edge}; border-top-color:{upper_edge}; border-bottom-color:{lower_edge}; border-radius:12px; padding:4px 8px; min-height:20px; }}
 QPushButton[orientationControl="true"] {{ padding:0; min-height:28px; }}
-QPushButton:hover {{ border-color:{accent}; }}
+QPushButton:hover {{ border-color:{slider_edge}; }}
+QPushButton:pressed {{ background:{field}; border-color:{slider_edge}; }}
 QPushButton:checked {{ background:{WORKFLOW_ACCENT}; color:#fff;
     border:1px solid {accent}; }}
 QPushButton#primary {{ background:{primary}; color:#fff; font-weight:600; }}
 QPushButton:disabled {{ color:{muted}; background:rgba(255,255,255,10); }}
 QPushButton#primary:disabled {{ background:rgba(255,255,255,10); color:{muted}; }}
+QWidget#scopeModeRow {{ background:{field}; border-radius:9px; }}
+QWidget#scopeModeRow QToolButton {{ background:transparent; border:1px solid transparent; color:{muted}; font-size:11px; border-radius:7px; padding:0 3px; }}
+QWidget#scopeModeRow QToolButton:checked {{ background:{primary}; color:#fff; }}
+QWidget#scopeModeRow QToolButton[nativeMaterial="true"] {{ background:transparent; }}
+QWidget#scopeModeRow QToolButton:focus {{ border-color:transparent; }}
+QWidget#scopeModeRow QToolButton[stageKeyboardFocus="true"]:focus {{ border-color:{focus}; }}
+QWidget#scopeModeRow QToolButton[stageOpticalLabel="true"],
+QWidget#scopeModeRow QToolButton[stageOpticalLabel="true"]:checked {{ background:transparent; color:transparent; }}
+QWidget#scopeHighlight[nativeMaterial="true"] {{ background:transparent; border:0; }}
+QLabel[scopeCaption="true"] {{ color:{muted}; font-size:11px; }}
 QFrame#workflowStages {{ background:{field}; border:1px solid {edge}; border-radius:17px; }}
 QFrame#workflowStages QPushButton {{ border:0; background:transparent; }}
-QFrame#workflowStages QPushButton:checked {{ background:transparent; color:#fff; }}
+QFrame#workflowStages QPushButton:checked {{ background:transparent; color:{lens_text}; font-weight:600; }}
 QWidget[glassControl="true"] {{ background:{field}; border:1px solid {edge}; border-radius:14px; }}
 QWidget[sliderPanel="true"]:hover, QWidget[sliderPanel="true"][sliderHighlighted="true"] {{ background:{slider_hover}; border-color:{slider_edge}; }}
-QWidget[stageHighlight="true"] {{ background:{primary}; border:1px solid {edge}; border-radius:14px; }}
+QWidget[stageHighlight="true"] {{ background:{lens}; border:1px solid {slider_edge}; border-top-color:{upper_edge}; border-radius:14px; }}
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {{ background:{field}; border:1px solid {edge}; border-radius:9px; padding:4px; min-height:20px; selection-background-color:{selected}; }}
 QComboBoxPrivateContainer {{ background:{popup}; border:1px solid {edge}; border-radius:{MENU_RADIUS}px; padding:5px; }}
 QComboBox QAbstractItemView {{ background:{popup}; color:{text}; border:0; selection-background-color:{selected}; }}
@@ -752,13 +897,26 @@ QComboBox[nativeMaterial="true"], QToolButton[nativeMaterial="true"] {{
 }}
 QWidget[sliderPanel="true"][nativeMaterial="true"]:hover,
 QWidget[sliderPanel="true"][nativeMaterial="true"][sliderHighlighted="true"] {{ background:transparent; border-color:transparent; }}
-QFrame#workflowStages QPushButton[nativeMaterial="true"]:checked {{ background:transparent; border:0; color:#fff; }}
+QFrame#workflowStages QPushButton[nativeMaterial="true"]:checked {{ background:transparent; border:0; color:{lens_text}; }}
 QPushButton#primary[nativeMaterial="true"] {{ color:#fff; }}
 QPushButton[nativeMaterial="true"]:checked {{ color:#fff; }}
 QPushButton[nativeMaterial="true"]:checked:disabled, QPushButton#primary[nativeMaterial="true"]:disabled {{ color:{muted}; }}
 QMenu {{ background:{popup}; border:1px solid {edge}; border-radius:{MENU_RADIUS}px; padding:6px; }}
 QMenu::item {{ padding:5px 16px; border-radius:5px; }}
 QMenu::item:selected {{ background:{selected}; color:{accent}; }}
+QPushButton:focus, QToolButton:focus, QComboBox:focus, QLineEdit:focus {{ border:1px solid {focus}; }}
+QFrame#workflowStages QPushButton:focus {{ background:transparent; border:0; }}
+QFrame#workflowStages QPushButton[stageKeyboardFocus="true"]:focus {{
+    border:1px solid {focus}; border-radius:14px;
+}}
+QFrame#workflowStages QPushButton[stageOpticalLabel="true"],
+QFrame#workflowStages QPushButton[stageOpticalLabel="true"]:checked,
+QFrame#workflowStages QPushButton[stageOpticalLabel="true"]:disabled {{ color:transparent; }}
+QWidget#stageHighlight[stageLensOpen="true"] {{
+    background:rgba(195,208,218,46); border:1px solid {slider_edge}; border-top-color:{upper_edge};
+}}
+QWidget#stageHighlight[nativeMaterial="true"], QWidget#stageHighlight[nativeMaterial="true"][stageLensOpen="true"] {{ background:transparent; border:0; }}
+QFrame#workflowHeader[nativeStageTabs="true"], QFrame#workflowStages[nativeStageTabs="true"], QWidget#stageHighlight[nativeStageTabs="true"] {{ background:transparent; border:0; }}
 QMenu::item:disabled {{ color:{muted}; }}
 QMenu#meterZoneMenu {{ border-radius:12px; padding:6px; }}
 QMenu#meterZoneMenu::item {{ padding:7px 14px 7px 28px; border-radius:8px; }}

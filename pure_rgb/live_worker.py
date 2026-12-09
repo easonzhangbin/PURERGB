@@ -3,6 +3,7 @@
 import json
 import hashlib
 import os
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
@@ -47,7 +48,7 @@ from .workspace import (
     checked_flex_research_controls,
     checked_nikon_research_controls,
 )
-from .flatfield import attach_calibration, use_render_gain_provider
+from .flatfield import apply_border_base_flatten, attach_calibration, use_render_gain_provider
 from .diagnostics import setup, event, failure, span, MemorySampler
 from .positive_post import post_codes
 from .output_orientation_cache import cached_preview, remember_completed, saved_exposure_preview
@@ -303,6 +304,13 @@ def _legacy_flatfield_binding(manifest, processor, source, config, snapshot):
         return None
 
 
+def _lru_put(cache, key, value, limit):
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
 class Session:
     def __init__(self, path, digest, state_directory):
         path = Path(path).resolve()
@@ -345,14 +353,16 @@ class Session:
                     raise ValueError("平场增益文件已改变")
                 self.identities[cal["gain_path"]] = self.identity(cal["gain_path"])
         self.processor = self.config = self.source = self.export = None
-        self.experimental, self.native_cache, self.references = {}, {}, {}
-        self.native_print_cache = {}
+        self.experimental = OrderedDict()
+        self.native_cache = OrderedDict()
+        self.references = OrderedDict()
+        self.native_print_cache = OrderedDict()
         self.native_print = None
-        self._spatial_context_cache = {}
-        self.headroom_cache = {}
-        self.flex_research_cache = {}
+        self._spatial_context_cache = OrderedDict()
+        self.headroom_cache = OrderedDict()
+        self.flex_research_cache = OrderedDict()
         self.nikon_reference_cache = None
-        self.nikon_research_cache = {}
+        self.nikon_research_cache = OrderedDict()
         self.smart_process_cache = None
         self.shared_measurement_cache = None
         self.shared_measurement_snapshot = self.manifest.get("shared_measurement_snapshot")
@@ -399,6 +409,10 @@ class Session:
                 Path(os.environ["NEGPY_USER_DIR"]) / "calibration",
                 self.recipe["raw"],
                 strength=self.recipe.get("flatfield_strength", 1.0),
+                color_strength=self.recipe.get("flatfield_color_strength"),
+                edge_boost=self.recipe.get("flatfield_edge_boost", 0.0),
+                edge_h=self.recipe.get("flatfield_edge_h", 0.0),
+                edge_v=self.recipe.get("flatfield_edge_v", 0.0),
             )
         reference_shape = (
             (applied.get("provenance") or {}).get("capture", {}).get("sensor_shape")
@@ -446,6 +460,11 @@ class Session:
             )
         else:
             validate_frozen_import(processor, self.manifest, source)
+        if self.recipe.get("flatfield") and float(self.recipe.get("flatfield_border_flatten", 0.0)) > 0.0:
+            source = apply_border_base_flatten(source, float(self.recipe["flatfield_border_flatten"]))
+            cached_src = getattr(processor, "_source_cache_value", None)
+            if cached_src is not None:
+                processor._source_cache_value = (source, *cached_src[1:])
         self.processor, self.source = processor, source
         # Match the actual encoder contract, without rendering an unnecessary baseline.
         from dataclasses import replace
@@ -503,24 +522,29 @@ class Session:
                 pixels, icc = inspect_tiff(payload)
             if pixels.shape != self.source.shape:
                 raise ValueError("Nikon 参考正像与完整来源几何不一致")
-            pixels.setflags(write=False)
+            pixels = np.frombuffer(pixels.tobytes(), dtype=np.uint16).reshape(pixels.shape)
             self.nikon_reference_cache = {
                 "identity": identity,
                 "pixels": pixels,
+                "_owner": pixels,
                 "icc": icc,
                 "pixels_sha256": hashlib.sha256(
                     memoryview(pixels).cast("B")
                 ).hexdigest(),
             }
         reference = self.nikon_reference_cache
+        same_owner = reference["pixels"] is reference.get("_owner")
         if (
             reference["pixels"].dtype != np.uint16
             or reference["pixels"].shape != self.source.shape
             or not reference["pixels"].flags.c_contiguous
             or reference["pixels"].flags.writeable
             or hashlib.sha256(reference["icc"]).hexdigest() != ICC_SHA256
-            or hashlib.sha256(memoryview(reference["pixels"]).cast("B")).hexdigest()
-            != reference["pixels_sha256"]
+            or (
+                not same_owner
+                and hashlib.sha256(memoryview(reference["pixels"]).cast("B")).hexdigest()
+                != reference["pixels_sha256"]
+            )
         ):
             raise ValueError("Nikon 中性参考缓存发生变化")
         return reference
@@ -560,14 +584,16 @@ class Session:
             if info["metering_window"] != self.shared_measurement_processing["metering_window"]:
                 raise ValueError("共享密度重放窗口与保存结果不一致")
             pixels, icc = inspect_tiff(payload)
-            pixels.setflags(write=False)
+            pixels = np.frombuffer(pixels.tobytes(), dtype=np.uint16).reshape(pixels.shape)
             self.shared_measurement_cache = dict(
-                pixels=pixels, icc=icc,
+                pixels=pixels, _owner=pixels, icc=icc,
                 sha256=hashlib.sha256(memoryview(pixels).cast("B")).hexdigest(),
             )
         cache = self.shared_measurement_cache
+        same_owner = cache["pixels"] is cache.get("_owner")
         if (cache["pixels"].shape != self.source.shape or cache["pixels"].flags.writeable
-                or hashlib.sha256(memoryview(cache["pixels"]).cast("B")).hexdigest() != cache["sha256"]
+                or (not same_owner
+                    and hashlib.sha256(memoryview(cache["pixels"]).cast("B")).hexdigest() != cache["sha256"])
                 or hashlib.sha256(cache["icc"]).hexdigest() != ICC_SHA256):
             raise ValueError("共享密度中性参考缓存发生变化")
         return cache["pixels"], cache["icc"]
@@ -639,15 +665,20 @@ class Session:
                 if full_resolution
                 else max(1, int(np.ceil(max(original.shape[:2]) / 1400)))
             )
-            self.references = {
-                view_key: (
+            _lru_put(
+                self.references,
+                view_key,
+                (
                     np.ascontiguousarray(
                         original if orientation_preview else original[::step, ::step]
                     ),
                     icc,
                     step,
-                )
-            }
+                ),
+                limit=1 if (full_resolution or orientation_preview) else 6,
+            )
+        else:
+            self.references.move_to_end(view_key)
         reference, icc, self.sample_step = self.references[view_key]
         if orientation_preview:
             reference = sample_oriented(
@@ -704,7 +735,9 @@ class Session:
                             spatial_source_key = _export_source_key(
                                 self.processor, spatial_config, self.manifest["inputs"]
                             )
-                        self._spatial_context_cache = {context_key: (spatial_config, spatial_source_key)}
+                        _lru_put(self._spatial_context_cache, context_key, (spatial_config, spatial_source_key), limit=4)
+                    else:
+                        self._spatial_context_cache.move_to_end(context_key)
                     spatial_config, spatial_source_key = self._spatial_context_cache[context_key]
                     validate_spatial_replay(
                         self.spatial_snapshot,
@@ -792,7 +825,7 @@ class Session:
                             strength=local_strength if headroom else 0, area=area,
                             print_ev=print_ev, tonal_evs=tonal_evs,
                         )
-                        self.native_print_cache = {key: deepcopy(self.processor.pure_native_print)}
+                        _lru_put(self.native_print_cache, key, deepcopy(self.processor.pure_native_print), limit=6)
                     elif highlight_controls:
                         payload, _ = _native_highlight_export(
                             self.processor,
@@ -818,19 +851,21 @@ class Session:
                         if other != icc:
                             raise ValueError("共享密度Native中性参考ICC不一致")
                         pixels, _ = self.source_view(pixels)
-                        self.native_cache = {key: pixels}
+                        _lru_put(self.native_cache, key, pixels, limit=1 if self.full_resolution else 6)
                         payload = None
                     else:
                         payload, _ = native_export(
                             self.processor, config, self.manifest["inputs"]
                         )
-                        self.native_print_cache = {key: deepcopy(self.processor.pure_native_print)}
+                        _lru_put(self.native_print_cache, key, deepcopy(self.processor.pure_native_print), limit=6)
                     if payload is not None:
                         pixels, other = inspect_tiff(payload)
                         if other != icc:
                             raise ValueError("预览工作 ICC 与原图不一致")
                         pixels, _ = self.source_view(pixels)
-                        self.native_cache = {key: pixels}
+                        _lru_put(self.native_cache, key, pixels, limit=1 if self.full_resolution else 6)
+            else:
+                self.native_cache.move_to_end(key)
             pixels = self.native_cache[key]
             self.native_print = deepcopy(self.native_print_cache.get(key))
         elif mode == "cool-shared-rgb" and recipe.get("nikon_research_controls"):
@@ -870,7 +905,9 @@ class Session:
                 )
                 if other != icc:
                     raise ValueError("Nikon 研究链预览 ICC 与保存图不一致")
-                self.nikon_research_cache = {key: pixels}
+                _lru_put(self.nikon_research_cache, key, pixels, limit=1 if self.full_resolution else 6)
+            else:
+                self.nikon_research_cache.move_to_end(key)
             pixels = self.nikon_research_cache[key]
         elif mode == "flex-endpoint" and recipe.get("flex_research_controls"):
             if recipe.get("density_metering"):
@@ -906,7 +943,9 @@ class Session:
                 )
                 if other != icc:
                     raise ValueError("Flex 研究链预览 ICC 与保存图不一致")
-                self.flex_research_cache = {key: pixels}
+                _lru_put(self.flex_research_cache, key, pixels, limit=1 if self.full_resolution else 6)
+            else:
+                self.flex_research_cache.move_to_end(key)
             pixels = self.flex_research_cache[key]
         elif mode == "cool-shared-rgb" and recipe.get("cool_headroom_controls"):
             document = recipe["cool_headroom_controls"]
@@ -937,7 +976,9 @@ class Session:
                 )
                 if other != icc:
                     raise ValueError("Cool 保留余量预览 ICC 与保存图不一致")
-                self.headroom_cache = {key: pixels}
+                _lru_put(self.headroom_cache, key, pixels, limit=1 if self.full_resolution else 6)
+            else:
+                self.headroom_cache.move_to_end(key)
             pixels = self.headroom_cache[key]
         else:
             if processing_view_key not in self.experimental:
@@ -956,14 +997,19 @@ class Session:
                     raise ValueError("实验预览工作 ICC 不一致")
                 fit_cls = SharedCurveFit if mode == "cool-shared-rgb" else EndpointFit
                 fit = fit_cls(**self.manifest["results"][mode]["fit"])
-                self.experimental = {
-                    processing_view_key: (
+                _lru_put(
+                    self.experimental,
+                    processing_view_key,
+                    (
                         (codes.astype(float) / 65535) ** GAMMA,
                         small,
                         analysis,
                         fit,
-                    )
-                }
+                    ),
+                    limit=1 if self.full_resolution else 6,
+                )
+            else:
+                self.experimental.move_to_end(processing_view_key)
             linear, small, analysis, fit = self.experimental[processing_view_key]
             pixels, _ = experimental_positive(
                 mode,

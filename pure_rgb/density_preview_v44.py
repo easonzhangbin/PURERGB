@@ -225,7 +225,7 @@ class DensityPreviewCache:
             from types import SimpleNamespace
             from . import workflow_render
             from .decoded_cache import render_decode_context, source_anchor
-            from .flatfield import attach_calibration
+            from .flatfield import apply_border_base_flatten, attach_calibration
             from .raw_import import is_standard_import, validate_frozen_import
 
             self._progress("source_prepare", 0.05, "正在读取原始素材，后续选区复用同一来源…")
@@ -251,7 +251,11 @@ class DensityPreviewCache:
                     initial_config, preconfigured = attach_calibration(
                         initial_config, manifest["calibration"],
                         self.owner.directory / "density-calibration", recipe["raw"],
-                        strength=recipe.get("flatfield_strength", 1.0))
+                        strength=recipe.get("flatfield_strength", 1.0),
+                        color_strength=recipe.get("flatfield_color_strength"),
+                        edge_boost=recipe.get("flatfield_edge_boost", 0.0),
+                        edge_h=recipe.get("flatfield_edge_h", 0.0),
+                        edge_v=recipe.get("flatfield_edge_v", 0.0))
                     candidate.pure_flatfield_reference_shape = (
                         (preconfigured.get("provenance") or {})
                         .get("capture", {}).get("sensor_shape")
@@ -304,7 +308,11 @@ class DensityPreviewCache:
                     config, applied = attach_calibration(
                         config, manifest["calibration"],
                         self.owner.directory / "density-calibration", recipe["raw"],
-                        strength=recipe.get("flatfield_strength", 1.0))
+                        strength=recipe.get("flatfield_strength", 1.0),
+                        color_strength=recipe.get("flatfield_color_strength"),
+                        edge_boost=recipe.get("flatfield_edge_boost", 0.0),
+                        edge_h=recipe.get("flatfield_edge_h", 0.0),
+                        edge_v=recipe.get("flatfield_edge_v", 0.0))
                     if is_standard_import(recipe.get("raw_import")):
                         processor.pure_flatfield_reference_shape = (
                             (applied.get("provenance") or {})
@@ -332,6 +340,14 @@ class DensityPreviewCache:
                     validate_frozen_import(processor, self.owner.manifest, source)
                 if decode_cache is not None:
                     decoded_certificate = decode_cache.take_source_certificate(source)
+                if recipe.get("flatfield") and float(recipe.get("flatfield_border_flatten", 0.0)) > 0.0:
+                    source = apply_border_base_flatten(source, float(recipe["flatfield_border_flatten"]))
+                    cached_src = getattr(processor, "_source_cache_value", None)
+                    if cached_src is not None:
+                        processor._source_cache_value = (source, *cached_src[1:])
+                    # Border flattening produces a new linear array; bind a fresh
+                    # certificate to it so Native/Flex/Nikon previews validate cleanly.
+                    decoded_certificate = None
                 session = SimpleNamespace(processor=processor, config=config, source=source)
                 self.source_prepare_calls += 1
             else:
@@ -386,7 +402,7 @@ class DensityPreviewCache:
         if entry is None:
             measured, window = smart_render_config(self.certificate.source, config, roi, recipe)
             entry = self.smart_measurements[key] = measured.process, window
-            while len(self.smart_measurements) > 4:
+            while len(self.smart_measurements) > 8:
                 self.smart_measurements.popitem(last=False)
         else:
             self.smart_measurements.move_to_end(key)
@@ -420,7 +436,7 @@ class DensityPreviewCache:
         if zones:
             receipt["zones"] = zones
         self.smart_reviews[key] = receipt
-        while len(self.smart_reviews) > 4:
+        while len(self.smart_reviews) > 8:
             self.smart_reviews.popitem(last=False)
         return receipt
 
@@ -702,7 +718,7 @@ class DensityPreviewCache:
                     identity=identity,
                     pixels=np.frombuffer(pixels.tobytes(), dtype=np.uint16).reshape(pixels.shape),
                 )
-                while len(self.references) > 2:
+                while len(self.references) > 6:
                     self.references.popitem(last=False)
                 return pixels
         anchor = getattr(self.owner, "anchor", None)
@@ -723,7 +739,7 @@ class DensityPreviewCache:
         reference = orient_codes(pixels[y0-b:y1-b:step, x0-a:x1-a:step], direction)
         self.references[key] = dict(identity=identity,
             pixels=np.frombuffer(reference.tobytes(), dtype=np.uint16).reshape(reference.shape))
-        while len(self.references) > 2:
+        while len(self.references) > 6:
             self.references.popitem(last=False)
         self.owner.reference_label = "已保存版本"
         return self.references[key]["pixels"] if share else reference.copy()
@@ -853,7 +869,7 @@ class DensityPreviewCache:
             cached = dict(pixels=np.frombuffer(pixels.tobytes(), dtype=np.uint16).reshape(pixels.shape), icc=icc,
                           native_join_receipt=joined if mode == "native" and (highlight or point or usm) else None)
             self.samples[sample_key] = cached
-            while len(self.samples) > 3:
+            while len(self.samples) > 8:
                 self.samples.popitem(last=False)
         pixels, icc = cached["pixels"], cached["icc"]
         current = self.owner._finish(pixels, recipe, mode)

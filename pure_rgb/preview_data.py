@@ -82,6 +82,132 @@ def verified_pixels(record):
     return _checked_pixels(path)
 
 
+def _stream_display_samples(path, step, *, include_scopes=False, scope_orientation=None):
+    """Stream RGB16 strips to extract strided display pixels and optional exact scope samples.
+
+    Avoids allocating a full-resolution 575 MiB RGB16 array in the UI process
+    when only a strided Fit grid (plus bounded scope samples) is required.
+    Returns ``None`` if the TIFF layout is not a standard contiguous or
+    deflate-strip RGB16 image.
+    """
+    import math
+    import tifffile
+
+    file_size = path.stat().st_size
+    with tifffile.TiffFile(path) as tif:
+        contiguous = contiguous_rgb_layout(tif, file_size)
+        compressed = None if contiguous is not None else deflate_rgb_strips(tif, file_size)
+        if contiguous is None and compressed is None:
+            return None
+        if contiguous is not None:
+            shape, icc, data_offset, dtype = contiguous
+        else:
+            shape, icc, strip_iter = compressed
+        height, width, channels = shape
+        if not icc:
+            raise ValueError("样片缺少 ICC")
+        out_h = (height + step - 1) // step
+        out_w = (width + step - 1) // step
+        grid = np.empty((out_h, out_w, channels), dtype=np.uint16)
+
+        scope_rows = scope_cols = scope_buf = None
+        scope_step = None
+        if include_scopes:
+            if scope_orientation:
+                scope_step = max(1, math.ceil(math.sqrt(height * width / 1_048_576)))
+                scope_rows = np.arange(0, height, scope_step, dtype=np.int64)
+                scope_cols = np.arange(0, width, scope_step, dtype=np.int64)
+            else:
+                from .workflow_scopes import scope_sample_indices
+
+                scope_rows, scope_cols = scope_sample_indices(shape)
+            scope_buf = np.empty((len(scope_rows), len(scope_cols), channels), dtype=np.uint16)
+
+        if contiguous is not None:
+            row_bytes = width * channels * 2
+            needed = set(range(0, height, step))
+            scope_map = {}
+            if scope_rows is not None:
+                for dst_idx, src_row in enumerate(scope_rows.tolist()):
+                    scope_map.setdefault(src_row, []).append(dst_idx)
+                    needed.add(src_row)
+            with path.open("rb") as stream:
+                for src_row in sorted(needed):
+                    stream.seek(data_offset + src_row * row_bytes)
+                    raw = stream.read(row_bytes)
+                    if len(raw) != row_bytes:
+                        raise ValueError("RGB16 TIFF 的像素区不完整")
+                    row_arr = np.frombuffer(raw, dtype=dtype).reshape(width, channels)
+                    if row_arr.dtype != np.uint16:
+                        row_arr = row_arr.astype(np.uint16)
+                    if src_row % step == 0:
+                        grid[src_row // step] = row_arr[::step]
+                    if scope_buf is not None and src_row in scope_map:
+                        sampled_row = row_arr[::scope_step] if scope_step is not None else row_arr[scope_cols]
+                        for dst_idx in scope_map[src_row]:
+                            scope_buf[dst_idx] = sampled_row
+        else:
+            row_cursor = 0
+            scope_pos = 0
+            scope_len = len(scope_rows) if scope_rows is not None else 0
+            for strip in strip_iter:
+                strip_h = strip.shape[0]
+                strip_end = row_cursor + strip_h
+                first_mod = (-row_cursor) % step
+                if first_mod < strip_h:
+                    dst_start = (row_cursor + first_mod) // step
+                    sampled_grid = strip[first_mod::step, ::step]
+                    grid[dst_start : dst_start + sampled_grid.shape[0]] = sampled_grid
+                if scope_buf is not None:
+                    while scope_pos < scope_len and scope_rows[scope_pos] < strip_end:
+                        local_y = int(scope_rows[scope_pos]) - row_cursor
+                        if scope_step is not None:
+                            scope_buf[scope_pos] = strip[local_y, ::scope_step]
+                        else:
+                            scope_buf[scope_pos] = strip[local_y, scope_cols]
+                        scope_pos += 1
+                row_cursor = strip_end
+
+    scopes = None
+    if include_scopes and scope_buf is not None:
+        from .workflow_scopes import compute_scopes, compute_scopes_from_sampled
+
+        if scope_orientation:
+            from .output_orientation import orient_codes
+
+            scopes = compute_scopes(orient_codes(scope_buf, scope_orientation))
+        else:
+            scopes = compute_scopes_from_sampled(scope_buf, shape, scope_cols)
+    return grid, icc, scopes
+
+
+def verified_display_samples(record, step=1, *, include_scopes=False, scope_orientation=None):
+    """Verify SHA-256 and decode strided display pixels (and optional scopes) with bounded RAM."""
+    from .diagnostics import span
+
+    path = Path(record["path"])
+    with span("verify_tiff_sha256"):
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != record["sha256"]:
+        raise ValueError("样片 TIFF 已变化，哈希核验失败")
+    if step > 1:
+        with span("verify_tiff_decode"):
+            streamed = _stream_display_samples(
+                path, step, include_scopes=include_scopes, scope_orientation=scope_orientation
+            )
+        if streamed is not None:
+            return streamed
+    pixels, icc = _checked_pixels(path)
+    scopes = None
+    if include_scopes:
+        from .workflow_display_cache import _scope_data
+
+        scopes = _scope_data(pixels, scope_orientation)
+    grid = pixels if step <= 1 else pixels[::step, ::step]
+    return grid, icc, scopes
+
+
 def _checked_pixels(path):
     from .diagnostics import span
 

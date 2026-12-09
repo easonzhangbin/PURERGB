@@ -73,6 +73,7 @@ def restore_visible_engine_preview(window):
 
     token = window.token
     window.shown_context = {**shown, "generation": token}
+    window.canvas.set_interactive_image(None)
     window.preview_activity.reset()
     window.set_preview_updating(False)
     window.show_preview_notice()

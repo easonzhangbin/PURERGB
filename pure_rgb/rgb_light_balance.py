@@ -837,14 +837,29 @@ def _prepare_flatfield(config, paths):
         raise ValueError("平场设置无效，请重新选择当前平场。")
     if not config.get("enabled", True):
         return None
-    strength = config.get("strength", 1.0)
-    if (isinstance(strength, bool) or not isinstance(strength, (int, float))
-            or not math.isfinite(strength) or not 0 <= strength <= 2):
-        raise ValueError("平场强度需为 0..2 的数。")
-    if strength == 0:
-        return None
-    from .flatfield import prepare_calibration
+    from .flatfield import (
+        apply_strength_curve,
+        prepare_calibration,
+        validate_flatfield_edge_boost,
+        validate_flatfield_strength,
+    )
     from .native import sha256
+
+    strength = validate_flatfield_strength(config.get("strength", 1.0), "平场强度")
+    color_strength = config.get("color_strength")
+    if color_strength is not None:
+        color_strength = validate_flatfield_strength(color_strength, "平场色彩强度")
+    edge_boost = validate_flatfield_edge_boost(config.get("edge_boost", 0.0), "平场边缘补强")
+    edge_h = validate_flatfield_edge_boost(config.get("edge_h", 0.0), "平场左右补强")
+    edge_v = validate_flatfield_edge_boost(config.get("edge_v", 0.0), "平场上下补强")
+    if (
+        strength == 0
+        and (color_strength is None or color_strength == 0)
+        and edge_boost == 0
+        and edge_h == 0
+        and edge_v == 0
+    ):
+        return None
 
     path = Path(config.get("path") or "").expanduser().resolve(strict=True)
     if not path.is_file():
@@ -857,16 +872,19 @@ def _prepare_flatfield(config, paths):
     mappings = calibration.get("compatibility", {}).get("sensor_mappings", [])
     if len(mappings) != len(paths) or any(not item.get("camera_verified") for item in mappings):
         raise ValueError("平场缺少可核对的相机型号或传感器画幅信息，不能用于片基量化。")
-    if strength != 1.0:
-        with np.errstate(over="ignore", invalid="ignore"):
-            gain = (1.0 + strength * (gain - 1.0) if strength < 1.0
-                    else np.power(gain, strength))
-    if not np.isfinite(gain).all() or np.any(gain <= 0):
-        raise ValueError("此平场在指定强度下无法生成有限的正增益。")
+    gain, strength_curve, effective_color = apply_strength_curve(
+        gain,
+        strength,
+        color_strength=color_strength,
+        edge_boost=edge_boost,
+        edge_h=edge_h,
+        edge_v=edge_v,
+    )
     gain.flags.writeable = False
     report = dict(applied=True, name=str(config.get("name") or path.name), path=str(path),
                   sha256=digest, gain_sha256=calibration["gain_sha256"], strength=float(strength),
-                  strength_curve="linear-blend" if strength <= 1.0 else "exposure-stops-v1",
+                  color_strength=float(effective_color),
+                  strength_curve=strength_curve,
                   measurement_basis="平场后", saturation_basis="original-uncorrected-RAW",
                   coordinate_space="unrotated full sensor-visible RAW, then standard-crop ROI",
                   sensor_mappings=mappings,

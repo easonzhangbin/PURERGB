@@ -171,7 +171,9 @@ class ImmutableSourceCertificate:
 
         if self.source.shape[0] * self.source.shape[1] >= 1_000_000:
             if self._leaf_pool is None:
-                workers = min(4, max(1, int(os.environ.get("RAYON_NUM_THREADS", "4"))))
+                env = os.environ.get("RAYON_NUM_THREADS")
+                requested = int(env) if env is not None else (os.cpu_count() or 4)
+                workers = min(8, max(1, requested))
                 self._leaf_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="density-leaf")
             return self._leaf_pool.submit(compute)
         ready = Future()

@@ -1,6 +1,6 @@
 # PURE RGB 使用指南
 
-**macOS / Apple 芯片 · 正式版 0.2.11 · Build 87**
+**macOS / Apple 芯片 · 正式版 0.2.12 · Build 94**
 
 PURE RGB 是基于 NegPy 0.68.0 开发的胶片数字化工作台。它把同一帧底片的红、绿、蓝三次独立 RAW 采集合成为一张照片，共用一套密度测量与画幅设置，再分别交给 NegPy、Nikon CMS 或 FlexColor 路线转换。默认使用完整 NegPy 原生测量；可选的智能分区测量支持逐格查看密度、试算异常区域的影响，并在确认排除后重新测量。另有独立的单张黑白负片流程。 [NegPy 上游](https://github.com/marcinz606/NegPy)
 

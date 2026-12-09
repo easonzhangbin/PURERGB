@@ -341,7 +341,7 @@ class DraftPreview:
         recipe = request["draft_recipe"]
         if (request["mode"] != "native" or request.get("full_resolution") or request.get("viewport")
                 or request.get("crop_locator") or request.get("repair_plan") is not None
-                or any(recipe.get(key) for key in ("lens_profile", "native_film", "source_mode"))):
+                or any(recipe.get(key) for key in ("lens_profile", "source_mode"))):
             return None
         return {"manifest": str(self.path), "identity": self.manifest_identity,
                 "sources": self.identities}
@@ -437,7 +437,7 @@ class DraftPreview:
         self.metering_receipt["highlight_evidence"] = self.saved_highlight_evidence
 
     def _render_preview(self, request, *, allow_full_viewport=True):
-        from .diagnostics import span
+        from .diagnostics import event as _route_event, span
         from .viewport_preview_v43 import (
             output_size_for_recipe, render_viewport, sample_full_viewport,
         )
@@ -490,6 +490,7 @@ class DraftPreview:
 
         interactive = render_interactive_post(self, request, recipe, mode)
         if interactive is not None:
+            _route_event("preview_route", token=request.get("token"), mode=mode, route="interactive_post")
             return interactive
         from .measurement_method import uses_native_endpoints
 
@@ -500,10 +501,12 @@ class DraftPreview:
             if native_sample is not None:
                 if self.anchor is not None:
                     self.anchor.pop("pixels", None)
+                _route_event("preview_route", token=request.get("token"), mode=mode, route="native_original_screen")
                 return native_sample
         with span("preview_sampled_density", mode=mode):
             sampled = self.density_preview.try_render(request, recipe, mode)
         if sampled is not None:
+            _route_event("preview_route", token=request.get("token"), mode=mode, route="density_sampled")
             if mode != "native" and "viewport" not in request:
                 return self._alternate_fit_frame(request, mode, *sampled)
             return sampled
@@ -516,6 +519,7 @@ class DraftPreview:
             if result is None:
                 if not allow_full_viewport:
                     return None
+                _route_event("preview_route", token=request.get("token"), mode=mode, route="full_viewport_fallback")
                 # Spatial/geometry operations keep their full-grid contract.
                 full_request = {key: value for key, value in request.items()
                                 if key not in ("viewport", "defer_reference")}
@@ -526,6 +530,9 @@ class DraftPreview:
                 self.sample_step = viewport["sample_step"]
             self._validate(request)
             return result
+        _route_event("preview_route", token=request.get("token"), mode=mode, route="render_frame_fallback",
+                     measurement_method=recipe.get("measurement_method"),
+                     full_resolution=bool(request.get("full_resolution")))
         result = self._render_frame(request)
         if request.get("full_resolution", False):
             self.output_size = [result[0].shape[1], result[0].shape[0]]

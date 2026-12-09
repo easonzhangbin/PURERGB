@@ -61,10 +61,6 @@ class EditHistoryUI:
         self.edit_menu.addAction(self.undo_action)
         self.edit_menu.addAction(self.redo_action)
         self._history_slider = None
-        self._history_slider_timer = QTimer(self)
-        self._history_slider_timer.setSingleShot(True)
-        self._history_slider_timer.setInterval(250)
-        self._history_slider_timer.timeout.connect(self.end_history_gesture)
         self._recipe_autosave_timer = QTimer(self)
         self._recipe_autosave_timer.setSingleShot(True)
         self._recipe_autosave_timer.timeout.connect(self.flush_recipe_autosave)
@@ -83,10 +79,11 @@ class EditHistoryUI:
         self.crop_button = QPushButton("裁切")
         self.crop_button.setObjectName("cropEdit")
         self.crop_button.setAccessibleName("裁切")
+        self.crop_button.setCheckable(True)
         self.crop_button.setIcon(QIcon(str(icons / "crop.svg")))
         self.crop_button.setIconSize(QSize(18, 18))
-        self.crop_button.setToolTip("直接在画布上裁切照片")
-        self.crop_button.clicked.connect(lambda: self.open_crop_tools(start_crop=True))
+        self.crop_button.setToolTip("直接在画布上裁切照片（任意阶段可用）")
+        self.crop_button.clicked.connect(self.toggle_crop_mode)
         layout.addWidget(self.crop_button)
 
     def sync_history_actions(self):
@@ -117,6 +114,7 @@ class EditHistoryUI:
                 control.setToolTip(caption)
         if hasattr(self, "crop_button"):
             self.crop_button.setEnabled(ready)
+            self.crop_button.setChecked(self.geometry_role == "crop")
 
     def begin_parameter_reset(self, control):
         self.end_history_gesture()
@@ -153,8 +151,7 @@ class EditHistoryUI:
         keys = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down,
                 Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Home, Qt.Key.Key_End)
         start = ((kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton)
-                 or (kind == QEvent.Type.KeyPress and event.key() in keys)
-                 or kind == QEvent.Type.Wheel)
+                 or (kind == QEvent.Type.KeyPress and event.key() in keys))
         finish = ((kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton)
                   or (kind == QEvent.Type.KeyRelease and event.key() in keys and not event.isAutoRepeat())
                   or kind == QEvent.Type.FocusOut)
@@ -165,16 +162,11 @@ class EditHistoryUI:
                 self._history_slider = watched
             quick_key = kind == QEvent.Type.KeyPress and self._is_native_print_slider(watched)
             if (kind == QEvent.Type.MouseButtonPress or quick_key) and self._tone_drag is not watched:
-                # A click on the slider may follow a wheel adjustment already
-                # grouped on this control. Continue its history, not its timer.
-                self._history_slider_timer.stop()
                 self.begin_tone_drag(watched)
                 if self._tone_drag is watched:
                     self.project.defer_recipe_autosave = True
                     if not self._recipe_autosave_timer.isActive():
                         self._recipe_autosave_timer.start(_RECIPE_AUTOSAVE_INTERVAL_MS)
-            elif kind == QEvent.Type.Wheel and self._tone_drag is not watched:
-                self._history_slider_timer.start()
         elif finish and self._history_slider is watched:
             # A held thumb emits sliderReleased after Qt consumes the event.
             if kind == QEvent.Type.MouseButtonRelease and self._tone_drag is watched and watched.isSliderDown():
@@ -185,7 +177,6 @@ class EditHistoryUI:
         if not getattr(self, "_history_slider", None):
             return
         self._history_slider = None
-        self._history_slider_timer.stop()
         self._tone_releasing = immediate_tone
         try:
             self.flush_advanced()
@@ -248,6 +239,21 @@ class EditHistoryUI:
                 self.canvas.fit()
             self.schedule_preview()
         self.status_message(("已重做：" if redo else "已撤回：") + label)
+
+    def toggle_crop_mode(self):
+        photo = self.current_photo()
+        if self.tasks.busy or not photo or not photo.get("initial_job"):
+            if hasattr(self, "crop_button"):
+                self.crop_button.setChecked(self.geometry_role == "crop")
+            return
+        if self.geometry_role == "crop":
+            self.leave_selection()
+            return
+        if self._straighten_panel is not None:
+            self._exit_straighten_draw(message=None)
+        self.begin_selection("crop")
+        if hasattr(self, "crop_button"):
+            self.crop_button.setChecked(self.geometry_role == "crop")
 
     def open_crop_tools(self, *, start_crop=False):
         if self.tasks.busy or not self.current_photo():

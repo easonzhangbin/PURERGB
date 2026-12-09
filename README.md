@@ -6,9 +6,15 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.11 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.11.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.12 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.12.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
+
+## 0.2.12 · 平场高清实时预览、全阶段裁切、除尘提速与液态玻璃 / Flat-field HD live preview, anytime crop, faster dust review & Liquid Glass
+
+平场亮度与色彩强度现支持独立调节至 **400%**，并新增**左右／上下方向补强**与**四边片基残差拉平**，拖动滑块自动实时刷新，松手后自动从 `decoded-cache` 零拷贝渲染约 `1600 px` 高清预览（24MP 约 `0.44 s`，96MP 约 `0.58 s`），同步支持 NegPy 原生、Nikon CMS 与 FlexColor 三路色彩引擎。工具栏「裁切」现可在任意阶段直接开关，切图与切回色彩引擎不再丢失预览。PURE Neg 除尘审核默认关闭检测圈，在 77.8MP（1,176 处尘点）实图上开启检测圈绘制从 **78.8 ms 降至 8.1 ms/帧**（默认关闭约 **3.4 ms/帧**），稀疏蒙版流式校验与增量 ICC 刷新从 **2,057 ms 降至 539 ms** 且与全图转换逐像素一致。全面升级 macOS 原生液态玻璃层级、滑块与导出 Metal 动效。
+
+Flat-field luminance and color strength now adjust independently up to **400%**, adding **directional horizontal/vertical edge boost** and **4-side film-base residual flattening** across NegPy Native, Nikon CMS, and FlexColor, with automatic ~1600 px non-blocking HD settle previews (~0.44 s on 24MP, ~0.58 s on 96MP). Toolbar cropping works directly from any stage, and switching engines or frames retains verified previews. Dust review now keeps inspection rings off by default and accelerates 77.8MP (1,176 regions) marker painting from **78.8 to 8.1 ms/frame** (3.4 ms/frame default) and sparse masked ICC refresh from **2,057 to 539 ms** with zero differing pixels. Native macOS Liquid Glass controls and Metal export transitions have been refined throughout. [中英文实测与更新说明 / Measurements and release notes](docs/releases/0.2.12.md)
 
 ## 0.2.11 · 高光预览、引擎切换与除尘 / Highlight previews, engine switching and dust repair
 

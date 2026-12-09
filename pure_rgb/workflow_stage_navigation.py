@@ -1,17 +1,21 @@
-"""Rubber Dock springs over the existing guarded workflow stage buttons.
+"""A travelling selection lens over the guarded workflow stage buttons."""
 
-Two independent edges and an overlaid action card never change page layout.
-Motion tokens follow the official Rubber Dock study.
-"""
-
-import math
+from time import monotonic
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QTimer, Qt, pyqtSlot
 from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout, QWidget
 
-from .motion_spring import Spring
-from .workflow_glass import obsidian_enabled, observe_appearance, system_dark, system_reduce_motion
+from .motion_spring import Spring, SpringFrame, _frame_interval
+from .stage_label_optics import StageLabelOptics
+from .stage_lens_animation import (
+    animate_stage_lens, cancel_stage_lens, lens_height_limit, travel_rect, TRAVEL_DURATION,
+)
+from .workflow_glass import obsidian_enabled, observe_appearance, system_dark, system_reduce_motion, system_solid_material
+
+
+def _static_lens():
+    return system_reduce_motion() or system_solid_material()
 
 
 def _clamp(value, low, high):
@@ -19,10 +23,13 @@ def _clamp(value, low, high):
 
 
 class StageNavigation(QObject):
-    def __init__(self, bar, buttons):
+    def __init__(self, bar, buttons, *, stage_actions=True):
         super().__init__(bar)
         self.bar, self.buttons = bar, buttons
+        self.stage_actions = stage_actions
         self.current_index = None
+        self.native_tabs = None
+        self._native_attempted = False
         self.disposed = self.expanded = self._snap_pending = False
         self._drag = None
         self._press_current = None
@@ -32,18 +39,26 @@ class StageNavigation(QObject):
         self._card_actions = []
         self.card = None
         self.indicator = QWidget(bar)
-        self.indicator.setObjectName("stageHighlight")
+        self.indicator.setObjectName("stageHighlight" if stage_actions else "scopeHighlight")
         self.indicator.setProperty("glassControl", True)
         self.indicator.setProperty("stageHighlight", True)
+        self.indicator.setProperty("glassCornerRadius", 32.0)
         self.indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.indicator.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.indicator.lower()
         self.indicator.hide()
-        self.left = Spring(self, 0, self._render_indicator, stiffness=640, damping=38)
-        self.right = Spring(self, 0, self._render_indicator, stiffness=150, damping=16)
-        self.nudge = Spring(self, 0, self._render_indicator, stiffness=300, damping=18)
-        self.card_width = Spring(self, 0, self._render_card, stiffness=340, damping=21)
-        self.card_height = Spring(self, 0, self._render_card, stiffness=230, damping=21)
+        self.optics = StageLabelOptics(bar, buttons, self.indicator)
+        self._flight = None
+        self.motion_timer = QTimer(self)
+        self.motion_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.motion_timer.timeout.connect(self._frame)
+        self.hold_timer = QTimer(self)
+        self.hold_timer.setSingleShot(True)
+        self.hold_timer.setInterval(100)
+        self.hold_timer.timeout.connect(self._open_press)
+        card_frame = SpringFrame(self, self._render_card)
+        self.card_width = Spring(self, 0, self._render_card, stiffness=520, damping=48, frame=card_frame)
+        self.card_height = Spring(self, 0, self._render_card, stiffness=610, damping=52, frame=card_frame)
         self.layout_timer = QTimer(self)
         self.layout_timer.setSingleShot(True)
         self.layout_timer.timeout.connect(self.snap_to_layout)
@@ -57,70 +72,123 @@ class StageNavigation(QObject):
         bar.installEventFilter(self)
         for index, button in buttons.items():
             button.installEventFilter(self)
-            button.setAccessibleDescription("切换到此步骤；再次按下可展开步骤操作与实时任务状态。")
+            button.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            if stage_actions:
+                button.setAccessibleDescription("切换到此步骤；再次按下可展开步骤操作与实时任务状态。")
             button.pressed.connect(lambda index=index: self._pressed(index))
             button.clicked.connect(lambda _checked=False, index=index: self._clicked(index))
         bar.destroyed.connect(self.dispose)
 
     @property
     def springs(self):
-        return self.left, self.right, self.nudge, self.card_width, self.card_height
+        return self.card_width, self.card_height
 
     def _target(self):
         button = self.buttons.get(self.current_index)
         return None if button is None or button.isHidden() else QRect(button.geometry())
 
-    def _render_indicator(self, _value=0):
-        if self.disposed or self._base.isEmpty():
+    def _set_optical(self, opened):
+        if bool(self.indicator.property("stageLensOpen")) == opened:
             return
-        left, right = sorted((self.left.value, self.right.value))
-        width = max(right - left, 24.0)
-        height = self._base.height() * _clamp(1 / math.sqrt(width / self._base.width()), .66, 1.1)
-        self.indicator.setGeometry(round(left + self.nudge.value),
-                                   round(self._base.center().y() + .5 - height / 2),
-                                   round(width), round(height))
+        self.indicator.setProperty("stageLensOpen", opened)
+        style = self.indicator.style()
+        style.unpolish(self.indicator)
+        style.polish(self.indicator)
+        self.indicator.update()
 
-    def _move_to(self, target, direction, *, drag=False):
-        if not direction:
-            self.left.tune(600, 44)
-            self.right.tune(600, 44)
+    def _place(self, rect, *, optical, depth=1.):
+        self.indicator.setGeometry(rect)
+        if optical:
+            self.optics.paint_lens(rect, depth)
         else:
-            lead, trail = ((1100, 56), (320, 26)) if drag else ((640, 38), (150, 16))
-            first, last = (trail, lead) if direction > 0 else (lead, trail)
-            self.left.tune(*first)
-            self.right.tune(*last)
-        self.left.to(target.left())
-        self.right.to(target.x() + target.width())
+            self.optics.clear()
+
+    def _stop_motion(self):
+        self.motion_timer.stop()
+        self._flight = None
 
     def _jump(self, target):
+        self._stop_motion()
+        cancel_stage_lens(self.indicator)
+        self._set_optical(False)
+        self._place(target, optical=False)
         self._base = QRect(target)
-        self.left.jump(target.left())
-        self.right.jump(target.x() + target.width())
-        self.nudge.jump(0)
         self._snap_pending = False
 
-    def select(self, index, *, animate=True):
+    def _travel(self, target, *, hold=False, duration=TRAVEL_DURATION):
+        was_travelling = self._flight is not None and self._flight[-1]
+        flying = not hold and (was_travelling or not self.indicator.property("stageLensOpen"))
+        self._stop_motion()
+        if _static_lens():
+            self._jump(target)
+            return
+        start = self.indicator.geometry()
+        if not hold:
+            self._set_optical(False)
+            # Adjacent segments can differ by one layout rounding pixel.
+            ordinary = abs(start.width() - target.width()) <= 1 and abs(start.height() - target.height()) <= 1
+            if flying and ordinary and animate_stage_lens(self.indicator, lambda: self._place(target, optical=False)):
+                return
+        self._set_optical(hold or start != target)
+        if start == target:
+            self._place(target, optical=hold)
+            return
+        self._flight = (start, QRect(target), monotonic(), duration, hold, flying)
+        self.motion_timer.start(_frame_interval(self.bar))
+
+    def _frame(self):
+        if not self._flight:
+            return
+        start, end, began, duration, hold, flying = self._flight
+        t = min(1., (monotonic() - began) / duration)
+        if flying:
+            rect = travel_rect(start, end, t, lens_height_limit(self.bar, end)).toRect()
+        else:
+            progress = 1 - (1 - t) ** 3
+            rect = QRect(*(round(a + (b - a) * progress) for a, b in zip(start.getRect(), end.getRect())))
+        if (rect == end and (not flying or t >= .75)) or t == 1:
+            self._stop_motion()
+            self._set_optical(hold)
+            self._place(end, optical=hold)
+        elif rect != self.indicator.geometry():
+            depth = 1. if hold else _clamp((rect.width() / max(1, self._base.width()) - 1) / .08, 0., 1.)
+            self._place(rect, optical=True, depth=depth)
+
+    def select(self, index, *, animate=True, refresh_actions=True):
         if self.disposed or index not in self.buttons:
             return
         if self.bar.layout() is not None:
             self.bar.layout().activate()
         previous, self.current_index = self.current_index, index
+        if previous != index:
+            if previous in self.buttons:
+                self.buttons[previous].setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self.buttons[index].setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         target = self._target()
         if target is None or target.isEmpty():
+            return
+        if self.native_tabs is not None:
+            self._base = QRect(target)
+            self.native_tabs.select(index)
+            if refresh_actions and previous != index:
+                self.refresh_stage_actions()
             return
         visible = self.indicator.isVisibleTo(self.bar)
         self.indicator.show()
         self.indicator.lower()
-        if (not animate or system_reduce_motion() or self._snap_pending or not visible
+        if (not animate or _static_lens() or self._snap_pending or not visible
                 or not self.bar.isVisible()):
             self._jump(target)
-        elif self.left.target != target.left() or self.right.target != target.x() + target.width():
+        elif previous != index:
             self._base = QRect(target)
-            center = (self.left.value + self.right.value) / 2
-            self._move_to(target, (target.center().x() > center) - (target.center().x() < center))
-        if self.expanded and previous != index:
+            self._travel(target)
+        if refresh_actions and previous != index:
+            self.refresh_stage_actions()
+
+    def refresh_stage_actions(self):
+        if self.expanded:
             self._populate_card()
-            self.card_height.tune(260, 20)
+            self.card_height.tune(610, 52)
             self.card_height.to(self._card_height)
 
     def snap_to_layout(self):
@@ -131,7 +199,32 @@ class StageNavigation(QObject):
         target = self._target()
         if target is None or target.isEmpty():
             return
-        if self._snap_pending or self._base != target:
+        if (not self._native_attempted and self.stage_actions and self.bar.isVisible()
+                and not self.bar.isWindow() and self.bar.objectName() == "workflowStages"):
+            from .stage_native_tabs import NativeStageTabs
+
+            self._native_attempted = True
+            self.native_tabs = NativeStageTabs.attach(self)
+            if self.native_tabs is not None:
+                self._stop_motion()
+                cancel_stage_lens(self.indicator)
+                self.optics.hide()
+                self.optics._detach()
+                self.indicator.hide()
+                surfaces = [self.bar, self.indicator]
+                header = self.bar.parentWidget()
+                if header is not None and header.objectName() == "workflowHeader":
+                    surfaces.append(header)
+                for widget in surfaces:
+                    widget.setProperty("nativeStageTabs", True)
+                    widget.style().unpolish(widget)
+                    widget.style().polish(widget)
+                    widget.update()
+        if self.native_tabs is not None:
+            self.native_tabs.sync()
+            self._snap_pending = False
+            self._base = QRect(target)
+        elif self._snap_pending or self._base != target:
             self._jump(target)
         self._render_card()
 
@@ -141,11 +234,11 @@ class StageNavigation(QObject):
     def _clicked(self, index):
         # idToggled already traversed the real stage guard. A new selection must
         # neither navigate twice nor expand immediately after its first click.
-        if (not self.disposed and not self._suppress_card
+        if (self.stage_actions and not self.disposed and not self._suppress_card
                 and index == self.current_index == self._press_current):
             self.set_expanded(not self.expanded)
 
-    def _activate(self, index, *, drag_direction=None):
+    def _activate(self, index):
         button = self.buttons.get(index)
         if button is None or not button.isEnabled() or button.isHidden():
             return
@@ -154,67 +247,96 @@ class StageNavigation(QObject):
             button.click()
         finally:
             self._suppress_card = False
-        # A rejected transition restores checked state synchronously. Snap back
-        # to that accepted stage, never a decorative false destination.
-        target = self._target()
-        if target is not None:
-            self.nudge.to(0)
-            if drag_direction is not None:
-                # Release retunes held-pointer springs even when its target
-                # already coincides exactly with the selected button.
-                self._move_to(target, drag_direction if self.current_index == index else 0)
-            elif (self.left.target != target.left()
-                    or self.right.target != target.x() + target.width()):
-                center = (self.left.value + self.right.value) / 2
-                direction = (target.center().x() > center) - (target.center().x() < center)
-                self._move_to(target, direction if self.current_index == index else 0)
 
-    @staticmethod
-    def _rubber(value, low, high, distance=46):
-        if value < low:
-            return low - (1 - 1 / ((low - value) * .55 / distance + 1)) * distance
-        if value > high:
-            return high + (1 - 1 / ((value - high) * .55 / distance + 1)) * distance
-        return value
+    def _press_rect(self, center):
+        rect = QRect(self._base)
+        rect.setWidth(round(rect.width() * 1.065))
+        rect.setHeight(min(self.bar.height() - 2, round(rect.height() * 1.10)))
+        low, high = rect.width() // 2 + 1, self.bar.width() - (rect.width() + 1) // 2 - 1
+        rect.moveCenter(QPoint(_clamp(center, low, max(low, high)), self._base.center().y()))
+        return rect
+
+    def _open_press(self):
+        drag = self._drag
+        if not drag or drag["opened"] or _static_lens():
+            return
+        drag["opened"] = True
+        self._stop_motion()
+        cancel_stage_lens(self.indicator, at_visible_position=True)
+        selected = self.buttons[self.current_index]
+        center = self._base.center().x() if drag["button"] is selected else drag["x0"]
+        rect = self._press_rect(center)
+        if drag["button"] is not selected:
+            seed = QRect(0, 0, rect.height(), rect.height())
+            seed.moveCenter(QPoint(drag["x0"], rect.center().y()))
+            self._place(seed, optical=True)
+        elif self.indicator.geometry() == self._base:
+            # Give the press a visible first frame even when page work delays a timer tick.
+            seed = self._base.adjusted(-1, -1, 1, 1).intersected(self.bar.rect())
+            self._place(seed, optical=True, depth=.20)
+        self._travel(rect, hold=True, duration=.14)
 
     def _pointer(self, watched, event):
+        kind = event.type()
         point = watched.mapTo(self.bar, event.position().toPoint())
-        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if watched not in self.buttons.values() or not watched.isEnabled() or self.current_index is None:
+                return False
+            if self._drag is not None:
+                return False
+            self._set_keyboard_focus(watched, False)
             self._cancelled_press = False
-            self._drag = dict(x0=point.x(), last=point.x(), live=False, direction=0, button=watched)
-        elif event.type() == QEvent.Type.MouseMove and self._drag:
+            self._drag = dict(x0=point.x(), live=False, opened=False, button=watched)
+            if not _static_lens():
+                if watched is self.buttons[self.current_index]:
+                    self._open_press()
+                else:
+                    self.hold_timer.start()
+        elif kind == QEvent.Type.MouseMove and self._drag:
             drag = self._drag
-            if not drag["live"] and abs(point.x() - drag["x0"]) > 4:
+            if not drag["live"] and abs(point.x() - drag["x0"]) >= min(4, QApplication.startDragDistance()):
                 drag["live"] = True
-                if isinstance(drag["button"], QPushButton):
-                    drag["button"].setDown(False)
+                self.hold_timer.stop()
+                cancel_stage_lens(self.indicator, at_visible_position=True)
+                drag["button"].setDown(False)
             if drag["live"]:
-                delta = point.x() - drag["last"]
-                drag["last"] = point.x()
-                if abs(delta) > .5:
-                    drag["direction"] = (delta > 0) - (delta < 0)
-                centers = [b.geometry().center().x() for b in self.buttons.values() if not b.isHidden()]
-                center = self._rubber(point.x(), min(centers), max(centers))
-                target = QRect(self._base)
-                target.moveCenter(QPoint(round(center), target.center().y()))
-                self._move_to(target, drag["direction"], drag=True)
-                self.nudge.to((center - _clamp(center, min(centers), max(centers))) * .35)
+                if not _static_lens():
+                    self._stop_motion()
+                    self._set_optical(True)
+                    self._place(self._press_rect(point.x()), optical=True)
                 return True
-        elif event.type() == QEvent.Type.MouseButtonRelease:
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self.hold_timer.stop()
             drag, self._drag = self._drag, None
             if self._cancelled_press:
                 self._cancelled_press = False
                 return True
             if drag and drag["live"]:
-                centers = [(index, button.geometry().center().x()) for index, button in self.buttons.items()
-                           if not button.isHidden() and button.isEnabled()]
-                if centers:
-                    center = (self.left.target + self.right.target) / 2
-                    center += drag["direction"] * .18 * (self._base.width() + 2)
-                    self._activate(min(centers, key=lambda item: abs(item[1] - center))[0],
-                                   drag_direction=drag["direction"])
+                visible = {i:b for i,b in self.buttons.items() if b.isEnabled() and not b.isHidden()}
+                previous = self.current_index
+                if visible and self.bar.rect().contains(point):
+                    self._activate(min(visible, key=lambda i: abs(visible[i].geometry().center().x() - point.x())))
+                if previous == self.current_index:
+                    self._travel(self._target())
                 return True
+            if drag and drag["opened"]:
+                # The regular clicked signal also runs the active-stage card action.
+                # Let a rejected transition or an outside release settle back too.
+                QTimer.singleShot(0, self._settle_press)
         return False
+
+    def _settle_press(self):
+        if not self.disposed and not self._drag and self.indicator.property("stageLensOpen"):
+            self._travel(self._target())
+
+    def _set_keyboard_focus(self, button, enabled):
+        if self.native_tabs is not None:
+            self.native_tabs.set_focus(enabled)
+        if bool(button.property("stageKeyboardFocus")) != enabled:
+            button.setProperty("stageKeyboardFocus", enabled)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
 
     def _make_card(self):
         self.card = QFrame(self.bar.window())
@@ -340,10 +462,10 @@ class StageNavigation(QObject):
             self.card.setEnabled(True)
             self.card.show()
             self.card.raise_()
-            self.card_width.tune(340, 21)
-            self.card_height.tune(230, 21)
+            self.card_width.tune(520, 48)
+            self.card_height.tune(610, 52)
             if self.card_height.value == 0:
-                self.card_width.jump(self._base.width())
+                self.card_width.jump(min(self._base.width(), 340, self.bar.window().width() - 24))
             self.status_timer.start()
             width, height = min(340, self.bar.window().width() - 24), self._card_height
         else:
@@ -352,8 +474,8 @@ class StageNavigation(QObject):
                 self.application.removeEventFilter(self)
                 self._filter_installed = False
             self.card.setEnabled(False)
-            self.card_width.tune(420 * .72, 30 * .66)
-            self.card_height.tune(420, 30)
+            self.card_width.tune(700, 55)
+            self.card_height.tune(780, 58)
             width, height = self._base.width(), 0
         if system_reduce_motion():
             self.card_width.jump(width)
@@ -371,8 +493,7 @@ class StageNavigation(QObject):
             return
         owner = self.bar.window()
         height = max(1, round(self.card_height.value))
-        give = _clamp(-self.card_height.velocity / 9000, -.04, .04)
-        width = round(_clamp(self.card_width.value * (1 + give), 120, max(120, owner.width() - 24)))
+        width = round(_clamp(self.card_width.value, 120, max(120, owner.width() - 24)))
         target = self._target()
         if target is None:
             return
@@ -393,23 +514,32 @@ class StageNavigation(QObject):
             source = self._drag["button"]
             if isinstance(source, QPushButton):
                 source.setDown(False)
+            self.hold_timer.stop()
             self._drag = None
             self._cancelled_press = True
             target = self._target()
             if target is not None:
-                self.nudge.to(0)
-                self._move_to(target, 0)
+                self._travel(target)
 
     def eventFilter(self, watched, event):
         if getattr(self, "disposed", True) or sip.isdeleted(self.bar):
             return False
         kind = event.type()
         relevant = watched is self.bar or watched in self.buttons.values()
+        if watched in self.buttons.values() and kind in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self._set_keyboard_focus(watched, kind == QEvent.Type.FocusIn and event.reason() in (
+                Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason))
         if kind == QEvent.Type.MouseButtonPress and self.expanded and isinstance(watched, QWidget):
             inside = (watched is self.bar or self.bar.isAncestorOf(watched)
                       or watched is self.card or self.card.isAncestorOf(watched))
             if not inside:
                 self.set_expanded(False)
+        if self.native_tabs is not None and relevant and kind in (
+            QEvent.Type.EnabledChange, QEvent.Type.LanguageChange, QEvent.Type.Hide,
+        ):
+            self.layout_timer.start(0)
+        if relevant and self._drag and kind in (QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate):
+            self._cancel_drag()
         if relevant and kind in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease}:
             if self._pointer(watched, event):
                 return True
@@ -418,7 +548,7 @@ class StageNavigation(QObject):
                 self.set_expanded(False)
                 self._cancel_drag()
                 return True
-            if relevant and event.key() in {Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            if self.stage_actions and relevant and event.key() in {Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End}:
                 keys = [index for index, button in self.buttons.items() if button.isEnabled() and not button.isHidden()]
                 if keys and self.current_index in keys:
                     position = keys.index(self.current_index)
@@ -429,10 +559,13 @@ class StageNavigation(QObject):
                     else:
                         position = _clamp(position + (1 if event.key() == Qt.Key.Key_Right else -1), 0, len(keys) - 1)
                     self._activate(keys[position])
-                    self.buttons[self.current_index].setFocus()
+                    self.buttons[self.current_index].setFocus(Qt.FocusReason.ShortcutFocusReason)
                     return True
         if watched is self.bar and kind == QEvent.Type.Hide:
             self._cancel_drag()
+            self._stop_motion()
+            self.hold_timer.stop()
+            cancel_stage_lens(self.indicator)
             self.expanded = False
             self.status_timer.stop()
             for spring in self.springs:
@@ -451,6 +584,14 @@ class StageNavigation(QObject):
     def dispose(self):
         if not getattr(self, "disposed", True):
             self.disposed = True
+            if self.native_tabs is not None:
+                self.native_tabs.dispose()
+                self.native_tabs = None
+            self._stop_motion()
+            self.hold_timer.stop()
+            if not sip.isdeleted(self.indicator):
+                cancel_stage_lens(self.indicator)
+                self.optics.dispose()
             self.layout_timer.stop()
             self.status_timer.stop()
             for spring in self.springs:

@@ -8,6 +8,13 @@ from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget
 
 
+class ParameterSlider(QSlider):
+    """Let the containing panel receive mouse-wheel and trackpad scrolling."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class SliderControl(QWidget):
     """A numeric parameter with a slider and a noneditable numeric readout.
 
@@ -93,7 +100,8 @@ class SliderControl(QWidget):
         self._update_text_height()
 
     def _create_slider(self):
-        slider = QSlider(Qt.Orientation.Horizontal, self)
+        slider = ParameterSlider(Qt.Orientation.Horizontal, self)
+        slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         slider.setFixedHeight(22)
         return slider
 
@@ -162,6 +170,8 @@ class SliderControl(QWidget):
             self.update()
 
     def _update_interaction(self):
+        from .workflow_glass import system_reduce_motion
+
         highlighted = self.isEnabled() and (self._hovered or self.slider.hasFocus())
         if bool(self.property("sliderHighlighted")) != highlighted:
             self.setProperty("sliderHighlighted", highlighted)
@@ -172,8 +182,19 @@ class SliderControl(QWidget):
                 self.style().unpolish(self)
                 self.style().polish(self)
         target = 1.0 if highlighted else 0.0
+        if not self.isVisible() or not self.isEnabled() or system_reduce_motion():
+            self._interaction.stop()
+            if self.property("sliderInteraction") != target:
+                self._animate_interaction(target)
+            return
+        if (self._interaction.state() == self._interaction.State.Running
+                and self._interaction.endValue() == target):
+            return
         self._interaction.stop()
-        self._interaction.setStartValue(float(self.property("sliderInteraction") or 0))
+        current = float(self.property("sliderInteraction") or 0)
+        if current == target:
+            return
+        self._interaction.setStartValue(current)
         self._interaction.setEndValue(target)
         self._interaction.start()
 

@@ -26,10 +26,15 @@ enum L10n {
         ])
     }
 
+    private static var solidMaterial: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    }
+
     static func installBackdrop(in window: NSWindow, root: NSView, obsidian: Bool) {
-        if obsidian {
+        if obsidian || solidMaterial {
             window.isOpaque = true
-            window.backgroundColor = obsidianChassis
+            window.backgroundColor = obsidian ? obsidianChassis : .windowBackgroundColor
             return
         }
         window.isOpaque = false
@@ -63,8 +68,8 @@ enum L10n {
 
     static func panel(_ view: NSView, horizontal: CGFloat, vertical: CGFloat,
                       obsidian: Bool, accented: Bool = false) -> NSView {
-        if obsidian {
-            let panel = ObsidianLightTableBar(accented: accented)
+        if solidMaterial {
+            let panel = SolidLightTableBar(obsidian: obsidian, accented: accented)
             embed(view, in: panel, horizontal: horizontal, vertical: vertical)
             return panel
         }
@@ -73,7 +78,8 @@ enum L10n {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
-            glass.style = .clear
+            glass.style = .regular
+            if obsidian { glass.tintColor = obsidianChassis.withAlphaComponent(0.58) }
             glass.cornerRadius = 18
             glass.contentView = host
             // The content view's intrinsic content size is insufficient for stack layouts.
@@ -84,6 +90,11 @@ enum L10n {
             return glass
         }
         #endif
+        if obsidian {
+            let panel = SolidLightTableBar(obsidian: true, accented: accented)
+            embed(host, in: panel, horizontal: 0, vertical: 0)
+            return panel
+        }
         let panel = NSView()
         panel.wantsLayer = true
         panel.layer?.cornerRadius = 18
@@ -93,8 +104,17 @@ enum L10n {
         return panel
     }
 
-    static func actionControl(_ button: NSButton, horizontal: CGFloat = 12) -> NSView {
+    static var interactiveGlass: Bool {
+        !solidMaterial && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    static func actionControl(_ button: NSButton) -> NSView {
         button.bezelStyle = .rounded
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), interactiveGlass {
+            button.bezelStyle = .glass
+        }
+        #endif
         button.controlSize = .regular
         return button
     }
@@ -106,19 +126,20 @@ enum L10n {
     }
 }
 
-private final class ObsidianLightTableBar: NSView {
+private final class SolidLightTableBar: NSView {
     private let accent: CAGradientLayer?
 
-    init(accented: Bool) {
-        accent = accented ? CAGradientLayer() : nil
+    init(obsidian: Bool, accented: Bool) {
+        accent = obsidian && accented ? CAGradientLayer() : nil
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = CGColor(srgbRed: 20 / 255.0, green: 21 / 255.0,
-                                         blue: 23 / 255.0, alpha: 1)
-        layer?.borderColor = CGColor(srgbRed: 52 / 255.0, green: 54 / 255.0,
-                                     blue: 60 / 255.0, alpha: 1)
+        // The light table window always uses Dark Aqua.
+        layer?.backgroundColor = NSColor(white: obsidian ? 0.085 : 0.14, alpha: 1).cgColor
+        let rim: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.65 : 0.33
+        layer?.borderColor = NSColor(white: rim, alpha: 1).cgColor
         layer?.borderWidth = 1
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 18
+        layer?.cornerCurve = .continuous
         if let accent {
             accent.startPoint = CGPoint(x: 0, y: 0.5)
             accent.endPoint = CGPoint(x: 1, y: 0.5)

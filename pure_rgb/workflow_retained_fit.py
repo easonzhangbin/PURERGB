@@ -104,11 +104,23 @@ def fit_key(manifest, context, repair, edge, *, review=False):
         if "output_orientation" in recipe:
             active["output_orientation"] = recipe["output_orientation"]
         if mode != "native":
-            # Alternate engines can use the shared Native density support, and
-            # recipe validity also depends on the Native process/point settings.
-            for field in ("native_controls", "native_spatial_controls"):
-                if field in recipe:
-                    active[field] = recipe[field]
+            # Alternate engines can use the shared Native density support and
+            # upstream process.* measurement settings, while pure Native print
+            # or Lab edits must not invalidate cached Nikon/Flex fit frames.
+            if "native_spatial_controls" in recipe:
+                active["native_spatial_controls"] = recipe["native_spatial_controls"]
+            native_controls = recipe.get("native_controls")
+            if isinstance(native_controls, dict):
+                values = native_controls.get("values")
+                if isinstance(values, dict):
+                    process_values = {
+                        k: v for k, v in values.items() if isinstance(k, str) and k.startswith("process.")
+                    }
+                    if process_values:
+                        active["native_controls"] = {
+                            "version": native_controls.get("version", 1),
+                            "values": process_values,
+                        }
         # Nikon CMS may consume the neutral Native TIFF. Flex selects its ICC
         # from Native, then Flex, then the first saved TIFF, in that order.
         records = doc["results"]
@@ -158,7 +170,7 @@ def fit_key(manifest, context, repair, edge, *, review=False):
 class RetainedFitStore:
     """Small disk LRU. Each atomic directory holds RGB16 including its source ICC."""
 
-    def __init__(self, root, max_bytes=256 * 1024**2, max_entries=24):
+    def __init__(self, root, max_bytes=256 * 1024**2, max_entries=48):
         self.root = Path(root)
         self.max_bytes = max_bytes
         self.max_entries = max_entries

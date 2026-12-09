@@ -66,14 +66,29 @@ def _identity(path):
 
 def write_oriented_display_records(directory, token, lease, before, after, *, reference_deferred=False):
     """Reorient a verified preview grid, preserving working ICC and sample scale."""
-    from .preview_data import verified_pixels
+    from .preview_data import verified_display_samples, verified_pixels
     from .preview_fit_transport import FIT_TRANSPORT, MAX_FIT_EDGE, read_fit_record, write_fit_records
 
-    def read(record):
-        decode = read_fit_record if record.get("transport") == FIT_TRANSPORT else verified_pixels
-        pixels, icc = decode(record)
-        source_step = record.get("display_source_step", 1)
-        return sample_oriented(pixels, before, after, source_step), icc, source_step
+    def read(record, forced_step=None):
+        source_step = int(record.get("display_source_step", 1) or 1)
+        if forced_step is not None and forced_step > source_step:
+            source_step = forced_step
+        if record.get("transport") == FIT_TRANSPORT:
+            pixels, icc = read_fit_record(record)
+            extra = max(1, (max(pixels.shape[:2]) + MAX_FIT_EDGE - 1) // MAX_FIT_EDGE) if forced_step is None else 1
+            effective_step = source_step * extra
+            return sample_oriented(pixels, before, after, effective_step), icc, effective_step
+        if source_step == 1 and isinstance(record.get("shape"), (list, tuple)) and len(record["shape"]) >= 2:
+            raw_max = max(int(record["shape"][0]), int(record["shape"][1]))
+            if raw_max > MAX_FIT_EDGE:
+                source_step = max(1, (raw_max + MAX_FIT_EDGE - 1) // MAX_FIT_EDGE)
+        if source_step > 1:
+            pixels, icc, _ = verified_display_samples(record, source_step, include_scopes=False)
+            return sample_oriented(pixels, before, after, 1), icc, source_step
+        pixels, icc = verified_pixels(record)
+        extra = max(1, (max(pixels.shape[:2]) + MAX_FIT_EDGE - 1) // MAX_FIT_EDGE)
+        effective_step = source_step * extra
+        return sample_oriented(pixels, before, after, effective_step), icc, effective_step
 
     current, reference = lease.current, lease.reference
     pixels, icc, source_step = read(current)
@@ -81,7 +96,7 @@ def write_oriented_display_records(directory, token, lease, before, after, *, re
         raise ValueError("方向预览画面超出适应窗口尺寸")
     compared = pixels
     if not reference_deferred and current["sha256"] != reference["sha256"]:
-        compared, other_icc, other_step = read(reference)
+        compared, other_icc, other_step = read(reference, forced_step=source_step)
         if compared.shape != pixels.shape or other_icc != icc or other_step != source_step:
             raise ValueError("方向预览与对照画面的尺寸或ICC不一致")
     records = write_fit_records(directory, token, pixels, compared, icc)

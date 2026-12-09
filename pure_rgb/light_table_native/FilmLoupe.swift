@@ -128,7 +128,7 @@ final class FilmLoupe: NSView {
         dockButton.bezelStyle = .circular
         dockButton.controlSize = .small
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), StudioStyle.interactiveGlass {
             dockButton.bezelStyle = .glass
             dockButton.borderShape = .circle
             dockButton.bezelColor = StudioStyle.charcoal

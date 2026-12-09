@@ -12,7 +12,7 @@ from .immutable_source_v44 import certificate_for
 
 
 MIN_SOURCE_PIXELS = 1_000_000
-MAX_WORKERS = 4
+MAX_WORKERS = 8
 
 
 def parallel_rows(source, row_count, row_factory):
@@ -23,7 +23,9 @@ def parallel_rows(source, row_count, row_factory):
     if type(row_count) is not int or row_count < 1 or not callable(row_factory):
         raise ValueError("Parallel cell statistics require complete original rows")
     try:
-        workers = min(MAX_WORKERS, max(1, int(os.environ.get("RAYON_NUM_THREADS", "4"))))
+        env = os.environ.get("RAYON_NUM_THREADS")
+        requested = int(env) if env is not None else (os.cpu_count() or 4)
+        workers = min(MAX_WORKERS, max(1, requested))
     except ValueError:
         return None
     # A subsequent request may replace certificate.checkpoint. Capture this

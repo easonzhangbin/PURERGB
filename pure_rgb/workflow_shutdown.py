@@ -41,6 +41,9 @@ def shutdown_window(window):
     capture_feedback = getattr(window, "capture_feedback", None)
     if capture_feedback is not None:
         capture_feedback.close()
+    flatfield_preview = getattr(window, "flatfield_preview", None)
+    if flatfield_preview is not None:
+        flatfield_preview.close()
     import_preview_timer = getattr(window, "import_preview_timer", None)
     if import_preview_timer is not None:
         import_preview_timer.stop()

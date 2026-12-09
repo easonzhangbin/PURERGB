@@ -158,7 +158,7 @@ def confirmed_crop_preview(window):
         image = cache["image"]
     elif (shown.get("photo") == context["photo"] and shown.get("engine") == context["engine"]
           and shown.get("recipe") == context["recipe"] and not shown.get("repair_plan_sha256")
-          and not shown.get("preview_quality", {}).get("approximate")
+          and not (shown.get("preview_quality") or {}).get("approximate")
           and getattr(window, "shown_display", None) == (window.display_revision, window.proof_space)):
         image = canvas.current
     else:

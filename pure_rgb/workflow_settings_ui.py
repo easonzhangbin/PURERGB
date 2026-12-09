@@ -2,8 +2,8 @@
 
 from copy import deepcopy
 
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QPalette, QPen
+from PyQt6.QtCore import QRectF, Qt, QVariantAnimation, pyqtSignal
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -17,7 +17,8 @@ from PyQt6.QtWidgets import (
 
 from .release import APP_VERSION
 from .workflow_combo import WorkflowComboBox
-from .workflow_glass import system_dark
+from .stage_lens_animation import TRAVEL_DURATION, lens_height_limit, travel_rect
+from .workflow_glass import obsidian_enabled, system_dark, system_reduce_motion, system_solid_material
 from .workflow_performance import (
     MIB,
     checked_performance_settings,
@@ -45,28 +46,122 @@ class SettingsTabBar(QTabBar):
         self.setExpanding(True)
         self.setDrawBase(False)
 
+        self._lens = self._from = self._to = QRectF()
+        self._pressed = -1
+        self._solid = self._reduce_motion = False
+        self._travel = QVariantAnimation(self)
+        self._travel.setStartValue(0.)
+        self._travel.setEndValue(1.)
+        self._travel.valueChanged.connect(self._advance)
+        self.currentChanged.connect(self._follow)
+
+    def _target(self):
+        if self.currentIndex() < 0:
+            return QRectF()
+        rect = QRectF(self.tabRect(self.currentIndex())).adjusted(3, 3, -3, -3)
+        if self.currentIndex() == self._pressed and not (self._solid or self._reduce_motion):
+            rect.adjust(-1, -1, 1, 1)
+        return rect
+
+    def _follow(self, *_):
+        self._solid, self._reduce_motion = system_solid_material(), system_reduce_motion()
+        target = self._target()
+        if target == self._to:
+            self.update()
+            return
+        self._travel.stop()
+        self._from, self._to = self._lens, target
+        if self._from.isEmpty() or target.isEmpty() or not self.isVisible() or self._reduce_motion or self._solid:
+            self._lens = target
+            self.update()
+            return
+        self._travel.setDuration(round(1000 * TRAVEL_DURATION)
+                                 if abs(self._from.center().x() - target.center().x()) > 2 else 110)
+        self._travel.start()
+
+    def _advance(self, t):
+        self._lens = travel_rect(self._from, self._to, t, lens_height_limit(self, self._to))
+        self.update()
+
+    def _settle(self):
+        self._travel.stop()
+        self._pressed = -1
+        self._lens = self._to = self._target()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._solid, self._reduce_motion = system_solid_material(), system_reduce_motion()
+        self._settle()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._settle()
+
+    def hideEvent(self, event):
+        self._settle()
+        super().hideEvent(event)
+
+    def mousePressEvent(self, event):
+        tab = self.tabAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and tab >= 0 and self.isTabEnabled(tab):
+            self._pressed = tab
+        super().mousePressEvent(event)
+        self._follow()
+
+    def mouseReleaseEvent(self, event):
+        self._pressed = -1
+        super().mouseReleaseEvent(event)
+        self._follow()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        dark = system_dark()
+        dark = obsidian_enabled() or system_dark()
         if not self.property("nativeMaterial"):
             edge = QColor(255, 255, 255, 48) if dark else QColor(32, 38, 48, 48)
             painter.setPen(QPen(edge))
             painter.setBrush(QColor("#353331" if dark else "#e5e6e9"))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
-        for index in range(self.count()):
-            rect = QRectF(self.tabRect(index)).adjusted(3, 3, -3, -3)
-            selected = index == self.currentIndex()
-            if selected:
-                painter.setBrush(QColor(255, 103, 66, 68) if dark else QColor(221, 66, 32, 48))
-                painter.setPen(QPen(QColor("#ff956f")) if self.hasFocus() else Qt.PenStyle.NoPen)
-                painter.drawRoundedRect(rect, 9, 9)
-            color = self.palette().color(
-                QPalette.ColorGroup.Active if self.isTabEnabled(index) else QPalette.ColorGroup.Disabled,
-                QPalette.ColorRole.WindowText,
-            )
-            painter.setPen(QColor("#ffb49b" if dark else "#861c09") if selected else color)
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.tabText(index))
+        lens = self._lens if self._travel.state() == self._travel.State.Running else self._target()
+        if not lens.isEmpty():
+            if self._solid:
+                painter.setBrush(QColor("#633a2d" if dark else "#efd3c6"))
+            else:
+                glaze = QLinearGradient(lens.topLeft(), lens.bottomLeft())
+                glaze.setColorAt(0., QColor(255, 158, 119, 118) if dark else QColor(255, 215, 194))
+                glaze.setColorAt(1., QColor(171, 80, 48, 90) if dark else QColor(225, 163, 133, 128))
+                painter.setBrush(glaze)
+            painter.setPen(QPen(QColor("#d19071" if dark else "#aa715c"), 0.8))
+            painter.drawRoundedRect(lens, 9, 9)
+        aperture = QPainterPath()
+        aperture.addRoundedRect(lens, 9, 9)
+        outside = QPainterPath()
+        outside.addRect(QRectF(self.rect()))
+        moving = self._travel.state() == self._travel.State.Running
+        depth = min(1., max(0., (lens.width() / max(1., self._to.width()) - 1.) / .08)) if moving else 0.
+        for inside, clip in ((False, outside.subtracted(aperture)), (True, aperture)):
+            painter.save()
+            painter.setClipPath(clip)
+            for index in range(self.count()):
+                rect = QRectF(self.tabRect(index))
+                enabled = self.isTabEnabled(index)
+                group = QPalette.ColorGroup.Active if enabled else QPalette.ColorGroup.Disabled
+                ink = self.palette().color(group, QPalette.ColorRole.WindowText)
+                if inside and enabled:
+                    ink = QColor("#ffe1d3" if dark else "#662a16")
+                painter.save()
+                painter.setPen(ink)
+                if inside and depth:
+                    painter.translate(rect.center())
+                    painter.scale(1. + depth * .055, 1. + depth * .04)
+                    painter.translate(-rect.center())
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.tabText(index))
+                painter.restore()
+            painter.restore()
+        if self.hasFocus() and self.currentIndex() >= 0:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#ffc49e" if dark else "#883710"), 1.5))
+            painter.drawRoundedRect(self._target(), 9, 9)
 
 
 class SettingsPanel(QWidget):

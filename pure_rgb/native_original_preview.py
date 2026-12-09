@@ -167,7 +167,7 @@ class _SampleForDisplay(DarkroomEngine):
                     base_metrics = {name: value for name, value in context.metrics.items()
                                     if name not in before or before[name] is not value}
                     meters[identity] = deepcopy(base_metrics), context.active_roi
-                    while len(meters) > 3:
+                    while len(meters) > 8:
                         meters.popitem(last=False)
             else:
                 cert.validate(img)
@@ -650,7 +650,9 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
     old_area = area and area["version"] == 1
     highlight = native_local_highlight(recipe) if mode == "native" else None
     point = recipe.get("native_float_controls") if mode == "native" else None
-    if (film and not (highlight or headroom or print_ev or tonal_evs)) or (point and not highlight):
+    # Film unmix belongs to the SDK normalization stage for every print EV,
+    # including zero. Explicit float point controls still need their renderer.
+    if point and not highlight:
         return None
     if flex and set(recipe.get("engine_controls", {}).get(mode, {}).get("values", {})) - {
         "curve_contrast", "curve_offset"
@@ -739,8 +741,12 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
     lab = wanted.lab
     viewport_proxy = (request.get("viewport_proxy") is True and mode == "native" and viewport is not None
                       and step > 1 and request.get("defer_reference") and not highlight)
+    screen_fit = (mode == "native" and request.get("defer_reference") is True
+                  and viewport is None and not locator and not engine_proxy and not edge
+                  and request.get("repair_plan") is None)
     approximate = (
-        (((native_tone or engine_proxy or alternate_drag or crop_grid) and viewport is None) or viewport_proxy)
+        (((native_tone or engine_proxy or alternate_drag or crop_grid) and viewport is None)
+         or screen_fit or viewport_proxy)
         and stage == "lab" and step > 1
         and lab.clahe_strength == lab.glow_amount == lab.halation_strength == 0
         and (lab.sharpen == 0 or lab.sharpen_method == SharpenMethod.USM)
@@ -884,7 +890,8 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
                 grid = grid_settings(native_rect, native_step)
             interactive = True
     key, config, stage, approximate = grid
-    if (mode == "native" and (viewport is not None or (approximate and native_tone) or (interactive and highlight))
+    if (mode == "native" and (viewport is not None or (approximate and (native_tone or screen_fit))
+                              or (interactive and highlight))
             and key not in samples):
         # Keep frequent reduced-scale edits and moving 100% tiles from
         # evicting exact Fit grids used when returning to the full view.
@@ -968,7 +975,7 @@ def _original_density_screen(owner, request, recipe, mode, *, capture_only, base
         cache.measurement_calls += int(not hit)
     else:
         samples.move_to_end(key)
-    while len(samples) > (3 if samples is cache.samples else 2):
+    while len(samples) > (8 if samples is cache.samples else 6):
         samples.popitem(last=False)
     if (mode == "native" and not interactive and finer_key is None
             and viewport is None and not highlight and stage == "base"):

@@ -260,21 +260,20 @@ class AdvancedPanel(QWidget):
                     changes[key] = current
                     continue
                 initial = self.initial_values[key]
+                if current == initial:
+                    continue
                 # Keep original precision for fields the user did not touch;
                 # the displayed readout can have fewer decimals than a recipe.
                 values = advanced_values(self.original, key)
-                changed = False
                 for spec in group.specs:
                     if current.get(spec.key, spec.default) == initial.get(
                         spec.key, spec.default
                     ):
                         continue
-                    changed = True
                     values.pop(spec.key, None)
                     if spec.key in current:
                         values[spec.key] = current[spec.key]
-                if changed:
-                    changes[key] = values
+                changes[key] = values
             candidate = apply_advanced(self.original, self.engine, self.bw, changes)
         except (ValueError, TypeError, KeyError) as error:
             self.error.setText("参数尚未应用：" + str(error))
