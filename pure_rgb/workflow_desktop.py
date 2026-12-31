@@ -2097,6 +2097,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         from .workflow_crop_ui import install_crop_panel
 
         self.repair_button = button("PURE Neg 除尘与审核…", self.start_repair, True)
+        from .repair_detection import DetectionSettings
+
+        self.repair_detection = DetectionSettings()
+        self.repair_detection.selection_changed.connect(self._sync_detection_button)
+        layout.addWidget(self.repair_detection)
         layout.addWidget(self.repair_button)
         layout.addWidget(button("恢复已有除尘审核", self.resume_repair))
         self.repair_status_note = text("", True)
@@ -2647,6 +2652,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.save_button,
                 self.retouch_save,
                 self.frame_next,
+                self.repair_detection,
                 self.repair_button,
             ):
                 control.setEnabled(ready and not busy)
@@ -2972,7 +2978,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                    " · 调整已自动保存" if dirty else " · 完整版本已就绪")
             )
             self.canvas_title.setToolTip(self.canvas_title.text())
-            self.repair_button.setEnabled(ready and not busy)
+            self._sync_detection_button()
             repair_status = self.project.repair_status(photo)
             self.repair_status_note.setText(repair_status["message"])
             if repair_status["state"] == "incompatible":
@@ -5277,11 +5283,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.flatfield_imported(request, result)
             pending_repair = getattr(self, "pending_repair_save", None)
             if action == "render" and pending_repair == request["id"]:
-                self.pending_repair_save = None
-                binding = self.project.data["jobs"][request["id"]]
-                if (binding["photo"] == self.project.data["current"]
-                        and binding["engine"] == self.project.photo()["engine"]):
-                    QTimer.singleShot(0, self.start_repair)
+                QTimer.singleShot(0, lambda: self._resume_repair_save(pending_repair))
         except Exception as error:
             if request.get("auto_import"):
                 self.auto_import.failed(request, str(error), False)
@@ -6511,10 +6513,35 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.repair_preparing = None
 
     def _cancel_repair_prepare(self):
+        self.pending_repair_save = None
         if self.tasks.busy:
             self.tasks.cancel()
+        else:
+            self._close_repair_preparing()
 
-    def start_repair(self):
+    def _sync_detection_button(self):
+        self.repair_button.setEnabled(
+            self.repair_detection.isEnabled() and bool(self.repair_detection.options()["detect"])
+        )
+
+    def _resume_repair_save(self, job_id):
+        if getattr(self, "pending_repair_save", None) != job_id:
+            return
+        self.pending_repair_save = None
+        preparing = self.repair_preparing
+        if preparing is None or preparing.failed:
+            return
+        binding = self.project.data["jobs"][job_id]
+        if (self.tasks.busy or binding["photo"] != self.project.data["current"]
+                or not self.current_photo() or binding["engine"] != self.project.photo()["engine"]
+                or self.project.photo()["saved"].get(binding["engine"]) != job_id
+                or self.project.dirty()):
+            self._close_repair_preparing()
+            self.status_message("当前照片或配方已变更，请重新开始除尘。")
+            return
+        self.start_repair(options=preparing.detection_options)
+
+    def start_repair(self, *, options=None):
         if self.tasks.busy or not self.current_photo():
             return
         photo = self.project.photo()
@@ -6522,9 +6549,15 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if reason is not None:
             GlassMessageBox.warning(self, "暂不能进入 PURE Neg 除尘", reason)
             return
+        if options is None:
+            options = self.repair_detection.options()
+        if not options["detect"]:
+            self.status_message("请至少勾选一项检测项目。")
+            return
         preparing = self._ensure_repair_preparing()
         try:
             if self.project.dirty():
+                preparing.detection_options = options
                 preparing.update_progress(
                     {"message": "正在保存当前完整版本；完成后自动开始尘点检测…"}
                 )
@@ -6545,7 +6578,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
             self.cancel_preview()
             preparing.update_progress(
-                {"message": "正在检测尘点、划痕与纤维…"}
+                {"message": "正在按所选项目检测…"}
             )
             self.tasks.start(
                 dict(
@@ -6556,8 +6589,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     directory=str(
                         self.project.workspace.root / "repairs" / uuid.uuid4().hex
                     ),
-                    polarity="bright",
-                    detect="dust,scratches,fibers",
+                    **options,
                 )
             )
             self.sync_controls()

@@ -46,6 +46,7 @@ from . import WORKSPACE_ROOT
 from .workflow_progress import WorkflowProgressBar
 from .branding import pureneg_powered_label, pureneg_wordmark_label
 from .raw_import import file_identity
+from .repair_inspection import Inspection
 from .preview_ui import Canvas, Work, display_image
 from .tasks import Tasks
 from .workflow_border_beam import attach_theme_beam
@@ -59,6 +60,7 @@ from .workflow_scroll import WorkflowScrollArea
 from .motion_sliders import ScrubberControl, ScrubberSlider
 from .workspace import write_json
 from .workflow_notices import NoticeLabel
+from .repair_detection import detection_summary
 
 # PURE Neg 原版设计系统（PURENeg.swift · StudioStyle）
 CHARCOAL = "#141517"
@@ -363,6 +365,7 @@ class RepairCanvas(Canvas):
         self.show_mask = True
         # Detection markers mirror PURE Neg's inspection rings (off by default).
         self.markers = []
+        self.protected_ids = set()
         self.excluded_ids = set()
         self.selected_id = None
         self.show_markers = False
@@ -438,6 +441,8 @@ class RepairCanvas(Canvas):
             if cx + half_w < v_left or cx - half_w > v_right or cy + half_h < v_top or cy - half_h > v_bottom:
                 continue
             rid = region["id"]
+            if rid in self.protected_ids:
+                continue
             rect = QRectF(cx - half_w, cy - half_h, w, h)
             if rid == selected_id:
                 selected_rect = rect
@@ -479,6 +484,8 @@ class RepairCanvas(Canvas):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def point(self, position):
+        if self.split and position.x() <= self.width() * self.fraction:
+            return None
         p = (position - self.origin) / self.zoom
         if (
             self.current
@@ -721,7 +728,7 @@ class RepairCanvas(Canvas):
             if active_add is not None:
                 painter.fillPath(transform.map(active_add), color)
         painter.restore()
-        if self.show_markers and self.markers:
+        if self.show_markers and self.markers and self.show_edit_preview:
             painter.save()
             if self.split:
                 painter.setClipRect(
@@ -1038,6 +1045,7 @@ class RepairDialog(QDialog):
         self.receipt = json.loads(self.path.read_text())
         self.edits = deepcopy(self.receipt["edits"])
         self.redo_strokes = []
+        self.inspection = None
         self.region_index = -1
         self.dirty, self.loading = False, True
         self._preview_loading = False
@@ -1045,12 +1053,16 @@ class RepairDialog(QDialog):
         self._closing = False
         self._displayed_strokes = []
         self._visible_review = self._previous_review = None
+        rebate = self._saved_rebate(self.receipt)
         self.draft_path = self.path.parent / "draft-edits.json"
         if self.draft_path.exists() and self.receipt["state"] in ("ready", "previewed"):
             draft = json.loads(self.draft_path.read_text())
-            if draft.get("revision") == self.receipt["revision"]:
+            if (draft.get("revision") == self.receipt["revision"]
+                    and draft.get("review_path", self.receipt.get("review_path")) == self.receipt.get("review_path")):
                 self.edits = draft["edits"]
-                self.dirty = self.edits != self.receipt["edits"]
+                if type(draft.get("keep_rebate")) is bool:
+                    rebate = draft["keep_rebate"]
+                self.dirty = self.edits != self.receipt["edits"] or rebate != self._saved_rebate(self.receipt)
         self.setWindowTitle("PURE RGB · PURE Neg 除尘审核")
         self.resize(1180, 780)
         self.setMinimumSize(980, 655)
@@ -1134,6 +1146,10 @@ class RepairDialog(QDialog):
         self.counts = QLabel("")
         self.counts.setObjectName("reviewCounts")
         column.addWidget(self.counts)
+        self.model_status = QLabel()
+        self.model_status.setWordWrap(True)
+        column.addWidget(self.model_status)
+        self._show_model_status()
 
         heading = QLabel("检测灵敏度")
         heading.setObjectName("reviewHeading")
@@ -1158,13 +1174,10 @@ class RepairDialog(QDialog):
             self.threshold_sliders[key] = row
         self.keep_rebate = ReviewCheckBox("保留片边和齿孔")
         baked = bool(self.receipt.get("review", {}).get("rebateBakedIn"))
-        self.keep_rebate.setChecked(
-            baked or bool(self.receipt.get("review", {}).get("thresholds", {}).get("keepRebate"))
-        )
+        self.keep_rebate.setChecked(baked or rebate)
         if baked:
             self.keep_rebate.setEnabled(False)
-            self.keep_rebate.setToolTip("这个预览已预先保护片边；重新检测后可切换。")
-        self.keep_rebate.toggled.connect(lambda _value: self._update_redetect_state())
+        self.keep_rebate.toggled.connect(self.mark_dirty)
         column.addWidget(self.keep_rebate)
         self.redetect_button = QPushButton("重新检测")
         self.redetect_button.setObjectName("reviewPrimary")
@@ -1246,7 +1259,7 @@ class RepairDialog(QDialog):
         self.tool.setSegmentToolTip(1, "B · 在漏掉的灰尘上涂抹")
         self.tool.setSegmentToolTip(2, "E · 涂抹误修区域以恢复原始像素")
         column.addWidget(self.tool)
-        self.tool_hint = QLabel("点击列表或画面中的检测圈定位；取消勾选可排除该处修复。")
+        self.tool_hint = QLabel("点击蒙版点位查看并撤销识别。按住空格拖动画面。")
         self.tool_hint.setObjectName("reviewHint")
         self.tool_hint.setWordWrap(True)
         column.addWidget(self.tool_hint)
@@ -1343,9 +1356,11 @@ class RepairDialog(QDialog):
         self.canvas.split_moved.connect(self.sync_divider)
         self.canvas.markers = self.receipt["review"]["regions"]
         self.canvas.excluded_ids = set(self.edits["excludedRegions"])
+        self.inspection = Inspection(self, region_kind_text)
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, activated=self.redo)
-        for key, target in (("[", -2), ("]", 2)):
+        radius_keys = (("[", -1), ("]", 1), ("【", -1), ("】", 1))
+        for key, target in radius_keys:
             QShortcut(QKeySequence(key), self).activated.connect(
                 lambda delta=target: self.radius.setValue(
                     max(1, min(96, self.radius.value() + delta))
@@ -1387,6 +1402,9 @@ class RepairDialog(QDialog):
             self._tool_selected()
 
     def _tool_selected(self, *_):
+        if self.inspection is not None:
+            self.inspection.bubble.hide()
+            self.canvas.setFocus()
         if self.tool.currentData() and self.view.currentData() == "source":
             self.view.setCurrentIndex(1)
             self.change_view()
@@ -1487,6 +1505,8 @@ class RepairDialog(QDialog):
         cached_original = self.original if previous and binding and previous["binding"] == binding else None
         mask_color = QColor(self.canvas.mask_color)
         edits = deepcopy(self.receipt["edits"])
+        rebate = self._saved_rebate(self.receipt)
+        protected = tuple(self.receipt.get("protected_regions", ()))
 
         def review_image(packet):
             if cache is not None and target is not None and target.icc == display:
@@ -1507,7 +1527,8 @@ class RepairDialog(QDialog):
                 clean = review_image(record)
             tinted = (mask_color, _build_tinted_mask(alpha, mask_color))
             return original, dict(
-                clean=clean, alpha=alpha, tinted=tinted, binding=binding, edits=edits, record=record
+                clean=clean, alpha=alpha, tinted=tinted, binding=binding, edits=edits, record=record,
+                keep_rebate=rebate, protected_regions=protected,
             )
 
         job = Work(0, read)
@@ -1518,10 +1539,15 @@ class RepairDialog(QDialog):
     def images_ready(self, token, result):
         if self._closing:
             return
-        self.original, frame = result
+        original, frame = result
         if frame["binding"] != self._review_binding():
             self.load_failed("审核来源或显示配置在读取期间改变，请重新载入")
             return
+        if self._preview_loading and not self._matches_review(frame):
+            self.loading = self._preview_loading = False
+            self.mark_dirty()
+            return
+        self.original = original
         self._present_review(frame)
 
     def _present_review(self, frame):
@@ -1537,13 +1563,17 @@ class RepairDialog(QDialog):
                 if mask is not None and size + mask.sizeInBytes() <= budget:
                     previous["tinted"] = (QColor(self.canvas.mask_color), mask)
                 self._previous_review = previous
+        self.preview_timer.stop()
         self._visible_review = frame
+        if self.inspection is not None:
+            self.inspection.set_protected(frame.get("protected_regions", ()))
+            self._refresh_counts()
         self.clean = frame["clean"]
         self.canvas.set_mask(frame["alpha"], tinted=frame.pop("tinted", None))
         self.loading = False
         self._preview_loading = False
         self._displayed_strokes = frame["edits"]["strokes"]
-        self.dirty = self.edits != frame["edits"]
+        self.dirty = not self._matches_review(frame)
         self._sync_draft()
         self._refresh_live_strokes()
         self.change_view()
@@ -1553,7 +1583,7 @@ class RepairDialog(QDialog):
         stats = review.get("stats", {})
         capabilities = (
             "FibreNet "
-            + ("已加载" if stats.get("learned_fibre_map") else "未加载")
+            + ({True: "已加载", False: "未加载"}.get(stats.get("learned_fibre_map"), "未报告"))
             + " · 除尘原生内核 "
             + ("已加载" if stats.get("native") else "未加载")
         )
@@ -1587,6 +1617,8 @@ class RepairDialog(QDialog):
         if not hasattr(self, "clean"):
             return
         mode = self.view.currentData()
+        if self.inspection is not None and (mode == "source" or self.canvas.split != (mode == "split")):
+            self.inspection.bubble.hide()
         self.canvas.split = mode == "split"
         self.canvas.show_edit_preview = mode != "source"
         self.canvas.set_images(
@@ -1603,7 +1635,7 @@ class RepairDialog(QDialog):
     # ------------------------------------------------------------------ #
 
     def _kind_counts(self):
-        excluded_ids = set(self.edits["excludedRegions"])
+        excluded_ids = set(self.edits["excludedRegions"]) | self.canvas.protected_ids
         total, excluded = Counter(), Counter()
         for region in self.receipt["review"]["regions"]:
             keys = [
@@ -1617,7 +1649,7 @@ class RepairDialog(QDialog):
 
     def _refresh_counts(self):
         regions = self.receipt["review"]["regions"]
-        excluded = set(self.edits["excludedRegions"])
+        excluded = set(self.edits["excludedRegions"]) | self.canvas.protected_ids
         active = sum(1 for region in regions if region["id"] not in excluded)
         text = f"自动 {active} 处 · 手动 {len(self.edits['strokes'])} 笔"
         self.counts.setText(text)
@@ -1633,6 +1665,20 @@ class RepairDialog(QDialog):
         )
         if kinds:
             self.counts.setToolTip(f"{text}\n{kinds}")
+
+    def _show_model_status(self):
+        summary, detail = detection_summary(self.receipt["review"])
+        self.model_status.setText(summary)
+        self.model_status.setToolTip(detail)
+
+    @staticmethod
+    def _saved_rebate(record):
+        review = record.get("review", {})
+        return bool(review.get("rebateBakedIn") or record.get("keep_rebate", False))
+
+    def _matches_review(self, record):
+        return (self.edits == record["edits"]
+                and self.keep_rebate.isChecked() == self._saved_rebate(record))
 
     def _applied_thresholds(self):
         thresholds = self.receipt.get("review", {}).get("thresholds", {}) or {}
@@ -1655,13 +1701,18 @@ class RepairDialog(QDialog):
         )
         changed = self._draft_thresholds() != self._applied_thresholds()
         baked = bool(self.receipt.get("review", {}).get("rebateBakedIn"))
-        rebate_changed = self.keep_rebate.isEnabled() and (
-            self.keep_rebate.isChecked()
-            != bool(self.receipt.get("review", {}).get("thresholds", {}).get("keepRebate"))
+        pending = self.tasks.busy and self.tasks.request.get("action") == "repair_redetect"
+        self.redetect_button.setText("取消重新检测" if pending else "重新检测")
+        self.redetect_button.setEnabled(pending or (editable and (changed or baked)))
+        self.keep_rebate.setEnabled(not baked and self._can_edit())
+        self.keep_rebate.setToolTip(
+            "这个预览已预先保护片边，重新检测后可切换。" if baked else "仅更新修复蒙版，无需重新检测。"
         )
-        self.redetect_button.setEnabled(editable and (changed or rebate_changed or baked))
 
     def redetect(self):
+        if self.tasks.busy and self.tasks.request.get("action") == "repair_redetect":
+            self.tasks.cancel()
+            return
         if self.loading or self.tasks.busy or self.dirty:
             self.status.setText("正在更新审核预览，请稍后重新检测。")
             return
@@ -1713,10 +1764,7 @@ class RepairDialog(QDialog):
             self.threshold_sliders[key].blockSignals(False)
         baked = bool(self.receipt.get("review", {}).get("rebateBakedIn"))
         self.keep_rebate.blockSignals(True)
-        self.keep_rebate.setChecked(
-            baked
-            or bool(self.receipt.get("review", {}).get("thresholds", {}).get("keepRebate"))
-        )
+        self.keep_rebate.setChecked(self._saved_rebate(self.receipt))
         self.keep_rebate.setEnabled(not baked)
         self.keep_rebate.blockSignals(False)
         self._update_redetect_state()
@@ -1724,11 +1772,14 @@ class RepairDialog(QDialog):
     def _apply_redetect(self, receipt):
         self.receipt = receipt
         self.edits = deepcopy(receipt["edits"])
-        self.redo_strokes.clear()
         self.draft_path.unlink(missing_ok=True)
         self.dirty = False
         self._rebuild_region_list()
+        if self.inspection is not None:
+            self.inspection.reset()
         self._reset_detection_panel()
+        self._show_model_status()
+        self._refresh_counts()
         self.load_images()
         unmatched = receipt.get("redetection", {}).get("unmatched_exclusions", 0)
         suffix = f"；{unmatched} 处旧排除未能映射到新点位" if unmatched else ""
@@ -1739,15 +1790,7 @@ class RepairDialog(QDialog):
     def region_changed(self, item):
         if not self._can_edit():
             return
-        self.edits["excludedRegions"] = [
-            self.regions.item(i).data(Qt.ItemDataRole.UserRole)["id"]
-            for i in range(self.regions.count())
-            if self.regions.item(i).checkState() == Qt.CheckState.Unchecked
-        ]
-        self.canvas.excluded_ids = set(self.edits["excludedRegions"])
-        self.canvas.update()
-        self._refresh_counts()
-        self.mark_dirty()
+        self.inspection.record_region(item)
 
     def locate(self, item):
         region = item.data(Qt.ItemDataRole.UserRole)
@@ -1778,45 +1821,45 @@ class RepairDialog(QDialog):
             self.status.setText("已达到 PURE Neg 单次审核笔画上限，请先完成当前审核。")
             return
         self.edits["strokes"].append(stroke)
+        if self.inspection is not None:
+            self.inspection.history.append(stroke)
         self.redo_strokes.clear()
         self.mark_dirty()
 
     def undo(self):
-        if self._can_edit() and not self.canvas.points and self.edits["strokes"]:
-            self.redo_strokes.append(self.edits["strokes"].pop())
-            self.mark_dirty()
+        self.inspection.replay(redo=False)
 
     def redo(self):
-        if self._can_edit() and not self.canvas.points and self.redo_strokes:
-            self.edits["strokes"].append(self.redo_strokes.pop())
-            self.mark_dirty()
+        self.inspection.replay(redo=True)
 
     def mark_dirty(self):
         previous = self._previous_review
         self._preview_error = False
-        if (previous and self.edits == previous["edits"] and not self.loading and not self.tasks.busy
+        if (previous and self._matches_review(previous) and not self.loading and not self.tasks.busy
                 and previous["binding"] == self._review_binding()):
             self.preview_timer.stop()
             self._present_review(previous)
             return
-        shown_edits = self._visible_review["edits"] if self._visible_review else self.receipt["edits"]
-        self.dirty = self.edits != shown_edits or self.tasks.busy or self._preview_loading
+        self.dirty = (not self._matches_review(self._visible_review or self.receipt)
+                      or self.tasks.busy or self._preview_loading)
         self._sync_draft()
         self._refresh_live_strokes()
         if self.dirty:
             self.status.setText("正在更新审核预览…")
             self.preview_timer.start()
         else:
+            self.preview_timer.stop()
             self.status.setText("审核预览已更新")
         self.refresh_actions()
 
     def _sync_draft(self):
         # Recalling a view does not rewrite the backend receipt. Persist the
         # displayed choices for reopening; confirm always submits them explicitly.
-        if self.dirty or self.edits != self.receipt["edits"]:
-            write_json(
-                self.draft_path, {"revision": self.receipt["revision"], "edits": self.edits}
-            )
+        if self.dirty or not self._matches_review(self.receipt):
+            draft = {"revision": self.receipt["revision"], "edits": self.edits,
+                     "review_path": self.receipt.get("review_path")}
+            draft["keep_rebate"] = self.keep_rebate.isChecked()
+            write_json(self.draft_path, draft)
         else:
             self.draft_path.unlink(missing_ok=True)
 
@@ -1836,7 +1879,9 @@ class RepairDialog(QDialog):
         self.regions.setEnabled(editable)
         self.tool.setEnabled(editable)
         self.radius.setEnabled(editable)
-        self.undo_button.setEnabled(editable and bool(self.edits["strokes"]))
+        undo = self.inspection.history
+        self.inspection.refresh()
+        self.undo_button.setEnabled(editable and bool(undo))
         self.redo_button.setEnabled(editable and bool(self.redo_strokes))
         self._sync_nav_buttons()
         self._update_redetect_state()
@@ -1857,6 +1902,7 @@ class RepairDialog(QDialog):
                     "revision": self.receipt["revision"],
                     "edits": deepcopy(self.edits),
                     "replace_live_preview": True,
+                    "keep_rebate": self.keep_rebate.isChecked(),
                 }
             )
         except Exception as error:
@@ -1886,6 +1932,7 @@ class RepairDialog(QDialog):
                 "revision": self.receipt["revision"],
                 "edits": deepcopy(self.edits),
                 "output": str(destination),
+                "keep_rebate": self.keep_rebate.isChecked(),
             }
         )
         self.status.setText("正在确认并核验修复结果，完成后返回工作台…")
@@ -1900,7 +1947,10 @@ class RepairDialog(QDialog):
             return
         self.receipt = result["receipt"]
         if request.get("action") == "repair_preview":
-            self.dirty = self.edits != self.receipt["edits"]
+            if not self._matches_review(self.receipt):
+                self.mark_dirty()
+                return
+            self.dirty = False
             self._sync_draft()
             self._preview_loading = True
             self.load_images()
@@ -1919,8 +1969,7 @@ class RepairDialog(QDialog):
         if self._closing:
             return
         if request.get("action") == "repair_preview":
-            shown = self._visible_review["edits"] if self._visible_review else self.receipt["edits"]
-            self.dirty = self.edits != shown
+            self.dirty = not self._matches_review(self._visible_review or self.receipt)
             self._preview_error = self.dirty
             self._sync_draft()
             self.status.setText("预览更新失败：" + message)
@@ -1928,9 +1977,14 @@ class RepairDialog(QDialog):
             return
         self.status.setText(message)
         if self.path.exists():
-            self.receipt = json.loads(self.path.read_text())
+            saved = json.loads(self.path.read_text())
+            if (request.get("action") == "repair_redetect"
+                    and saved.get("review_path") != self.receipt.get("review_path")):
+                self._apply_redetect(saved)
+            else:
+                self.receipt = saved
         self.refresh_actions()
-        if not getattr(self.parent(), "automation", False):
+        if not cancelled and not getattr(self.parent(), "automation", False):
             GlassMessageBox.warning(self, "审核未完成", message)
 
     def _stop_review(self):

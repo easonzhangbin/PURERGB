@@ -352,6 +352,8 @@ def prepare(request, on_progress):
         review_path=result["reviewPath"],
         review=review,
         preview=validation,
+        keep_rebate=bool(review.get("rebateBakedIn")),
+        protected_regions=[],
         edits={"excludedRegions": [], "strokes": []},
     )
     write_json(root / "receipt.json", receipt)
@@ -363,7 +365,17 @@ REDETECT_THRESHOLD_FIELDS = (
 )
 
 
-def _redetect_thresholds(request):
+def _keep_rebate(request, receipt):
+    # Older receipts only recorded the last choice on the detection transaction.
+    previous = receipt.get("redetection", {}).get("keep_rebate", False)
+    current = receipt.get("keep_rebate", previous) or receipt.get("review", {}).get("rebateBakedIn", False)
+    value = request.get("keep_rebate", current)
+    if type(value) is not bool:
+        raise ValueError("保留片边选项必须是布尔值")
+    return value
+
+
+def _redetect_thresholds(request, receipt=None):
     """Map the dialog's percent-style request onto PURE Neg 0.5..2 factors."""
     thresholds = {}
     for field in REDETECT_THRESHOLD_FIELDS:
@@ -374,10 +386,7 @@ def _redetect_thresholds(request):
         if not 0.5 <= value <= 2.0:
             raise ValueError(f"重新检测 {field} 灵敏度必须在 0.5 到 2 之间")
         thresholds[field] = value
-    keep_rebate = request.get("keep_rebate", False)
-    if type(keep_rebate) is not bool:
-        raise ValueError("保留片边选项必须是布尔值")
-    return thresholds, keep_rebate
+    return thresholds, _keep_rebate(request, receipt or {})
 
 
 def redetect(request, on_progress):
@@ -388,7 +397,8 @@ def redetect(request, on_progress):
     swapping the receipt's review pointer.
     """
     path = Path(request["receipt"]).resolve()
-    receipt = json.loads(path.read_text())
+    original = path.read_bytes()
+    receipt = json.loads(original)
     if receipt["state"] not in ("ready", "previewed"):
         raise ValueError("审核不可重新检测；请重新分析，不能改写签名记录或锁")
     if request["revision"] != receipt["revision"]:
@@ -400,54 +410,59 @@ def redetect(request, on_progress):
     edits = request.get("edits", receipt["edits"])
     if set(edits) - {"excludedRegions", "strokes"}:
         raise ValueError("本桥接只支持灰尘排除与补修，不包含牛顿环")
-    thresholds, keep_rebate = _redetect_thresholds(request)
+    thresholds, keep_rebate = _redetect_thresholds(request, receipt)
     import uuid
 
     edits_path = path.parent / ("edits-" + uuid.uuid4().hex + ".json")
     edits_path.write_text(
         json.dumps(edits, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     )
-    receipt.update(state="redetecting")
-    write_json(path, receipt)
-    try:
-        result = run_cli(
-            current["root"],
-            receipt["work_root"],
-            "redetect",
-            {
-                "review": receipt["review_path"],
-                "edits": edits_path,
-                "dust-sensitivity": thresholds["dust"],
-                "fiber-sensitivity": thresholds["fibers"],
-                "scratch-sensitivity": thresholds["scratches"],
-                "patch-sensitivity": thresholds["patches"],
-                "fiber-curl": thresholds["curl"],
-                "fiber-softness": thresholds["softness"],
-                "keep-rebate": "yes" if keep_rebate else "no",
-            },
-            on_progress,
-        )
-        review = result["review"]
-        if review["depth"] != 16:
-            raise ValueError("PURE Neg 重新检测源位深发生变化")
-        validation = verify_repair(
-            receipt["source"], review["cleanedPath"], review["maskPath"],
-            source_identity=source_identity,
-        )
-    except BaseException as error:
-        receipt.update(state="uncertain", error=str(error))
-        write_json(path, receipt)
-        raise
+    flags = {
+        "review": receipt["review_path"],
+        "edits": edits_path,
+        "dust-sensitivity": thresholds["dust"],
+        "fiber-sensitivity": thresholds["fibers"],
+        "scratch-sensitivity": thresholds["scratches"],
+    }
+    # PURE Neg 0.4.8 takes only the three original thresholds.
+    for key, flag in (("patches", "patch-sensitivity"), ("curl", "fiber-curl"), ("softness", "fiber-softness")):
+        if thresholds[key] != 1.0:
+            flags[flag] = thresholds[key]
+    if keep_rebate:
+        flags["keep-rebate"] = "yes"
+
+    # Redetection builds a separate review. Keep the current one usable even
+    # if the worker is terminated before the new pixels have been verified.
+    result = run_cli(current["root"], receipt["work_root"], "redetect", flags, on_progress)
+    review = result["review"]
+    if review["depth"] != 16:
+        raise ValueError("PURE Neg 重新检测源位深发生变化")
     remapped_edits = {
         "excludedRegions": result.get("excludedRegions", []),
         "strokes": edits["strokes"],
     }
+    # The signed review always points to the unedited detector output.
+    rendered = result.get("preview")
+    if rendered is None:
+        if any(remapped_edits.values()) or keep_rebate:
+            raise ValueError("PURE Neg 未返回保留人工修改和片边设置的预览，已保留原审核")
+        rendered = review
+    validation = verify_repair(
+        receipt["source"], rendered["cleanedPath"], rendered["maskPath"],
+        source_identity=source_identity,
+    )
+    if path.read_bytes() != original:
+        raise ValueError("重新检测期间审核已变更，已保留当前审核")
+    receipt.pop("live_preview_stage", None)
+    receipt.pop("edits_path", None)
     receipt.update(
         state="ready",
         review_path=result["reviewPath"],
         review=review,
         preview=validation,
         edits=remapped_edits,
+        keep_rebate=keep_rebate,
+        protected_regions=rendered.get("protectedRegions", []),
         redetection={
             "thresholds": thresholds,
             "keep_rebate": keep_rebate,
@@ -483,6 +498,11 @@ def revise(request, on_progress, confirm=False):
         raise ValueError("审核选择文件超过 PURE Neg 接口限制")
     edits_path.write_text(encoded_edits)
     flags = {"review": receipt["review_path"], "edits": edits_path}
+    keep_rebate = _keep_rebate(request, receipt)
+    if keep_rebate:
+        flags["keep-rebate"] = "yes"
+    elif receipt.get("review", {}).get("rebateBakedIn"):
+        raise ValueError("原检测结果已应用片边保护，请先重新检测")
     replace_live = not confirm and bool(request.get("replace_live_preview"))
     previous_stage = receipt.get("live_preview_stage") if replace_live else None
     previous_edits = receipt.get("edits_path") if previous_stage else None
@@ -518,6 +538,8 @@ def revise(request, on_progress, confirm=False):
         state="confirmed" if confirm else "previewed",
         edits=edits,
         edits_path=str(edits_path),
+        keep_rebate=keep_rebate,
+        protected_regions=result.get("protectedRegions", []),
         preview=validation,
     )
     if confirm:

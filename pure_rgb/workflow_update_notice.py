@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "已升级至 NegPy 0.72.0，加快三色 RAW 解码、首次调色和适屏预览。\n"
-            "印相选项移到胶片配置旁。部分相纸曲线已更新，重新印相时色调可能变化。"
+            "在修整审核中选择灰尘类型、检测项目和灵敏度，点按蒙版可撤销单处识别。\n"
+            "使用 FibreNet + v8 需另行安装 PURE Neg 0.4.11 或更新版本。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

@@ -22,7 +22,6 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -589,7 +588,7 @@ class Workbench(PreviewWindow):
                 "directory": str(self.workspace.root / "repairs" / uuid.uuid4().hex),
                 "backend": self.settings.get("backend", str(DEFAULT_BACKEND)),
                 "detect": self.settings.get("detect", "dust,scratches,fibers"),
-                "polarity": self.settings.get("polarity", "bright"),
+                "polarity": self.settings.get("polarity", "auto"),
                 "sensitivity": self.settings.get("sensitivity", 1),
             }
         )
@@ -751,25 +750,10 @@ class Workbench(PreviewWindow):
         form = QFormLayout()
         backend = QLineEdit(self.settings.get("backend", str(DEFAULT_BACKEND)))
         form.addRow("PURE Neg Resources", backend)
-        polarity = QComboBox()
-        for title, key in [("亮灰尘", "bright"), ("暗灰尘", "dark"), ("自动", "auto")]:
-            polarity.addItem(title, key)
-        polarity.setCurrentIndex(
-            polarity.findData(self.settings.get("polarity", "bright"))
-        )
-        form.addRow("灰尘极性", polarity)
-        choices = {}
-        current = self.settings.get("detect", "dust,scratches,fibers").split(",")
-        for key, title in [
-            ("dust", "灰尘"),
-            ("scratches", "划痕"),
-            ("fibers", "毛发／纤维"),
-            ("patches", "柔斑（额外研究）"),
-        ]:
-            choice = QCheckBox(title)
-            choice.setChecked(key in current)
-            choices[key] = choice
-            form.addRow(choice)
+        from .repair_detection import DetectionSettings
+
+        detection = DetectionSettings(self.settings)
+        form.addRow(detection)
         layout.addLayout(form)
         layout.addWidget(
             button(
@@ -793,15 +777,11 @@ class Workbench(PreviewWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            detect = ",".join(k for k, v in choices.items() if v.isChecked())
-            if not detect:
+            options = detection.options()
+            if not options["detect"]:
                 QMessageBox.warning(self, "设置未保存", "至少选择一类检测项目。")
                 return
-            self.settings.update(
-                backend=backend.text().strip(),
-                detect=detect,
-                polarity=polarity.currentData(),
-            )
+            self.settings.update(backend=backend.text().strip(), **options)
             write_json(PREFERENCES, self.settings)
 
     def open_native(self):
