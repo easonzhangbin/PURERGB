@@ -6,9 +6,15 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.12 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.12.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.13 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.13.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
+
+## 0.2.13 · 三色 RAW 加速与印相更新 / Faster RAW decoding and updated prints
+
+成像引擎升级至 **NegPy 0.72.0**。支持的三色 RAW 可加速全分辨率解码。首次调色先显示快速预览，再完成适屏画面。切回照片后可复用有效测量结果。「印相」移到「胶片配置」旁。新版 Kodak RA-4 与 Ilford Multigrade FB Classic 曲线可能改变重新印相的色调。升级后首次重建缓存时，请接好原始素材盘。
+
+**NegPy 0.72.0** accelerates full-resolution decoding for supported RAW captures. A quick preview precedes the full Fit view, and returning to a photo reuses compatible metering data. Print options now sit beside the film settings. Updated Kodak RA-4 and Ilford Multigrade FB Classic curves can change the tone of new renders. Keep the originals connected for the first cache rebuild. [更新说明 / Release notes](docs/releases/0.2.13.md)
 
 ## 0.2.12 · 平场高清实时预览、全阶段裁切、除尘提速与液态玻璃 / Flat-field HD live preview, anytime crop, faster dust review & Liquid Glass
 
@@ -151,14 +157,14 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ## 安装与启动
 
-**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.11/PURE-RGB-0.2.11-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.13/PURE-RGB-0.2.13-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 ### 从源码运行
 
-需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.11 正式版源码。
+需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.13 正式版源码。
 
 ```bash
-git clone --branch v0.2.11 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch v0.2.13 https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command
@@ -167,7 +173,7 @@ python3 bootstrap.py
 要在 Finder 里启动，可在本机完成上述安装后构建应用。该应用仍使用构建时的源码目录和虚拟环境。
 
 ```bash
-vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.11.app"
+vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.13.app"
 ```
 
 应用在启动后及持续运行期间每 24 小时查询 GitHub 正式发布通道。点击「查看更新」阅读说明并下载安装，也可以在 macOS 的 PURE RGB 菜单中主动检查。
@@ -196,7 +202,7 @@ vendor/negpy/.venv/bin/python -m pure_rgb.nikon_resource_probe
 
 ## 许可与致谢
 
-**上游项目：[marcinz606/NegPy](https://github.com/marcinz606/NegPy)。** PURE RGB 是基于 NegPy 的派生开发版本，感谢原作者 marcinz606 及 NegPy 贡献者；保留原项目署名与 GPL-3.0 许可。当前采用的 NegPy 基线为 0.68.0（[`d8123a9`](https://github.com/marcinz606/NegPy/tree/d8123a9b2a18fdaab5941347a91e402fa936d3dc)）。
+**上游项目：[marcinz606/NegPy](https://github.com/marcinz606/NegPy)。** PURE RGB 是基于 NegPy 的派生开发版本，感谢原作者 marcinz606 及 NegPy 贡献者；保留原项目署名与 GPL-3.0 许可。当前采用的 NegPy 基线为 0.72.0（[`ef0ef7c`](https://github.com/marcinz606/NegPy/tree/ef0ef7c270fed3e3ecb025c18f101e794003a631)）。
 
 软件源码采用 [GPL-3.0](LICENSE)。项目由 NegPy 的开源工作发展而来，并参考 cool-colors、flexcolor-tool 与 nkscan。品牌图标和字标保留各自权利。详见 [第三方来源与许可](THIRD_PARTY_NOTICES.md)。
 

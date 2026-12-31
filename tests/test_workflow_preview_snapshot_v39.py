@@ -222,58 +222,21 @@ def test_proof_switch_uses_owned_snapshot_during_unsaved_edits_without_render(tm
     host.snapshot_store.close()
 
 
-def test_deferred_comparison_stays_hidden_until_matching_reference_is_loaded(tmp_path, monkeypatch):
-    from pure_rgb.workflow_desktop import QTimer, WorkflowWindow
-
+def test_legacy_pair_displays_only_current_even_after_proof_change(tmp_path, monkeypatch):
     host = display_host(tmp_path)
     source, reference = record(tmp_path), record(tmp_path, "reference", 5000)
-    host.compare = SimpleNamespace(checked=False, isChecked=lambda: host.compare.checked)
-    host.tasks = SimpleNamespace(busy=False)
-    host.preview_timer = SimpleNamespace(isActive=lambda: False)
-    host.canvas.update = lambda: None
-    host.canvas.refresh_detail_comparison = lambda: None
-    requests, queued = [], []
+    Path(reference["path"]).unlink()
+    requests = []
     host.request_preview = lambda **kwargs: requests.append(kwargs)
-    monkeypatch.setattr(QTimer, "singleShot", lambda _, callback: queued.append(callback))
-    for name in ("_comparison_frame_matches", "_sync_comparison", "_request_comparison", "toggle_compare"):
-        setattr(host, name, MethodType(getattr(WorkflowWindow, name), host))
-
-    host.load_records(source, source, temporary=dict(token=1, reference_deferred=True), context=context())
-    host.compare.checked = True
-    host.toggle_compare()
-    assert not requests and not host.canvas.split
+    host.load_records(source, reference, temporary=dict(token=1), context=context())
     host.pool.work[-1].run()
-    assert host.shown_context["reference_deferred"] and host.canvas.current is not None
-    assert host.canvas.reference is None and not host.canvas.split and not requests
-    assert len(queued) == 1
-    host.compare.checked = False
-    host.toggle_compare()
-    queued.pop()()
-    assert not requests and not host.canvas.split
+    assert host.canvas.current is not None and host.canvas.reference is None
+    lease = host.snapshot_store.acquire()
+    assert lease.reference["sha256"] == lease.current["sha256"] == source["sha256"]
+    lease.release()
     host.proof_changed("srgb")
     host.pool.work[-1].run()
-    assert host.canvas.reference is None and host.shown_context["reference_deferred"]
-
-    host.compare.checked = True
-    host.toggle_compare()
-    assert requests == [{"tone_edit": False}]
-    assert host.canvas.reference is None and not host.canvas.split
-
-    host.token = 2
-    host.load_records(source, reference, temporary=dict(token=2), context=context(2))
-    late = host.pool.work[-1]
-    host.token = 3
-    late.run()
-    assert not host.canvas.split and host.canvas.reference is None
-
-    host.load_records(source, reference, temporary=dict(token=3), context=context(3))
-    host.pool.work[-1].run()
-    assert host.canvas.split and host.canvas.reference != host.canvas.current
-    assert host.canvas.reference.colorSpace().iccProfile() == host.display_target.icc
-    assert host.shown_context == context(3)
-    host.compare.checked = False
-    host.toggle_compare()
-    assert not host.canvas.split and requests == [{"tone_edit": False}]
+    assert not host.errors and not requests and host.canvas.reference is None
     host.snapshot_store.close()
 
 

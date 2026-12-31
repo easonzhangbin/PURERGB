@@ -3,6 +3,7 @@
 import json
 import hashlib
 import os
+import pickle
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -94,6 +95,35 @@ def check_preview_superseded():
 
 def preview_checkpoint():
     return _REQUEST_STATE.checkpoint() if _REQUEST_STATE is not None else lambda: None
+
+
+def qualify_metal_after_delivery(check):
+    """Keep first-use Metal validation off the CPU frame's delivery path."""
+    if _REQUEST_STATE is None:
+        check()
+    else:
+        _REQUEST_STATE.metal_check = check
+
+
+def _finish_metal_check(incoming, delivered):
+    from .preview_requests_v44 import PreviewSuperseded
+
+    check, incoming.metal_check = getattr(incoming, "metal_check", None), None
+    if check is None or not delivered or not incoming.pending.empty():
+        return
+    checkpoint = incoming.checkpoint()
+
+    def qualify():
+        try:
+            checkpoint()
+            check()
+        except PreviewSuperseded:
+            pass
+        except Exception as error:
+            # The CPU frame is already in the UI. Never emit a second reply.
+            failure("native_preview_qualification_failed", error)
+
+    incoming.on_idle = qualify
 
 
 def _checked_preview_request(request):
@@ -195,12 +225,8 @@ def _checked_preview_request(request):
         raise ValueError("除尘只可延后到拖动预览结束时重放")
     if "defer_reference" in request and (
         request["defer_reference"] is not True or "draft_recipe" not in request
-        or full_resolution or request.get("crop_locator")
-        or (request.get("repair_plan") is not None and mode != "native"
-            and "viewport" not in request)
-        or "interactive_edge" in request
     ):
-        raise ValueError("延后对比参考仅支持普通适应窗口与局部高清预览")
+        raise ValueError("单图预览只适用于草稿请求")
     if "crop_source_grid" in request and (
         request["crop_source_grid"] is not True or not request.get("crop_locator")
         or "draft_recipe" not in request
@@ -218,7 +244,7 @@ def _checked_preview_request(request):
             raise ValueError(f"{label}长边必须为 {minimum} 到 {MAX_FIT_EDGE} 像素的整数")
         repaired_engine_proxy = (
             field == "interactive_edge" and request.get("engine_proxy") is True
-            and mode in ("cool-shared-rgb", "flex-endpoint")
+            and mode in ("native", "cool-shared-rgb", "flex-endpoint")
         )
         repair_supported = defer_repair or repaired_engine_proxy or (
             mode == "native" and field == "fit_edge"
@@ -243,7 +269,7 @@ def _finish_preview_repair(request, session, pixels, reference, icc):
         validate_frame(plan, request["draft_recipe"], session.manifest, request["mode"])
         return pixels, pixels, None, {**quality, "repair_deferred": True,
                                        "label": "拖动预览 · 松手后应用除尘"}
-    if request.get("defer_reference") is True and getattr(session, "reference_deferred", False):
+    if request.get("defer_reference") is True:
         reference = pixels
     from .repair_pipeline import preview_repair
 
@@ -309,6 +335,51 @@ def _lru_put(cache, key, value, limit):
     cache.move_to_end(key)
     while len(cache) > limit:
         cache.popitem(last=False)
+
+
+class NativeMeterHistory:
+    """Tiny, worker-private snapshots. Never retain a RAW, session or array view."""
+
+    MAX_BYTES = 32 * 1024
+
+    def __init__(self):
+        from .output_orientation_cache import cache_budget_bytes
+
+        self.limit = min(8, cache_budget_bytes() // self.MAX_BYTES)
+        self.entries = OrderedDict()
+        self.pending = None
+
+    def clear(self):
+        self.entries.clear()
+        self.pending = None
+
+    def lookup(self, cache, identity):
+        if not self.entries:
+            return None
+        key = cache._source_descriptor(cache.owner), identity
+        data = self.entries.get(key)
+        if data is None:
+            return None
+        # Only bytes we created in this process. No files or IPC input.
+        self.entries.move_to_end(key)
+        return pickle.loads(data)
+
+    def stage(self, cache, identity, entry):
+        if not self.limit or any(
+            isinstance(value, np.ndarray) and value.nbytes > self.MAX_BYTES for value in entry[0].values()
+        ):
+            return
+        try:
+            data = pickle.dumps(entry, protocol=5)
+        except (pickle.PicklingError, AttributeError, TypeError):
+            return
+        if len(data) <= self.MAX_BYTES:
+            self.pending = (cache._source_descriptor(cache.owner), identity), data
+
+    def finish(self, delivered):
+        if delivered and self.pending is not None:
+            _lru_put(self.entries, *self.pending, self.limit)
+        self.pending = None
 
 
 class Session:
@@ -1120,10 +1191,14 @@ def main():
         os.setsid()
     from .repair_preview_worker import RepairPreviewWorker
 
+    from .native_screen_history import NativeScreenHistory
+
+    screens = NativeScreenHistory()
     repair_worker = RepairPreviewWorker()
     session = None
     retained_density = None
     fit_reference = FitReferenceCache()
+    native_meters = NativeMeterHistory()
     incoming = _REQUEST_STATE = IncomingRequests(sys.stdin)
     for line in incoming:
         worker_received_ns = time.monotonic_ns()
@@ -1137,9 +1212,13 @@ def main():
             if isinstance(request, dict) and request.get("action") == "clear_derived":
                 repair_worker.close()
                 fit_reference.clear()
+                native_meters.clear()
+                screens.clear()
                 cache = getattr(session, "density_preview", None)
                 if cache is not None:
                     cache.clear_derived()
+                if retained_density is not None:  # previous session replacement was interrupted
+                    retained_density.clear_derived()
                 continue
             _checked_preview_request(request)
             incoming.begin(request)
@@ -1169,9 +1248,9 @@ def main():
             )
             if not reused:
                 # Release the old RAW and native caches before decoding another photo.
-                repair_worker.close()
+                repair_worker.release_session()
                 fit_reference.clear()
-                verified_inputs = getattr(session, "authenticated_inputs", None)
+                verified_inputs = screens.inputs or getattr(session, "authenticated_inputs", None)
                 if getattr(session, "density_preview", None) is not None:
                     retained_density = session.density_preview
                     session.density_preview = None
@@ -1185,6 +1264,10 @@ def main():
                     **({"authenticated_inputs": verified_inputs} if "draft_recipe" in request and verified_inputs else {}),
                 )
                 session.repair_worker = repair_worker
+                if session_type is DraftPreview:
+                    session.native_meters = native_meters
+                    session.native_screens = screens
+                    screens.remember_inputs(session)
                 if retained_density is not None:
                     if hasattr(session, "density_preview") and retained_density.rebind(session):
                         session.density_preview = retained_density
@@ -1197,7 +1280,13 @@ def main():
                 session._validate(request)
                 if session.density_preview is None:
                     session.density_preview = DensityPreviewCache(session)
-                session.density_preview.prepare_source()
+                # Match the delivered Fit, including the manifest digest
+                # and any rendering options. An idle warmup needs no new RAW
+                # if the next tone edit can reuse this photo's normalized grid.
+                fit = dict(request, tone_edit=True, defer_reference=True)
+                fit.pop("warm_source")
+                if not screens.bases or screens.base_key(session, fit) not in screens.bases:
+                    session.density_preview.prepare_source()
                 incoming.check()
                 emit(type="result", token=request["token"], preview_cache=session.density_preview.cache_report)
                 continue
@@ -1223,7 +1312,7 @@ def main():
                 **({"resources": resources.report()} if resources is not None else {}),
             )
             interactive = "interactive_edge" in request and (quality or {}).get("interactive_frame") is True
-            reference_deferred = request.get("defer_reference") is True and getattr(session, "reference_deferred", False)
+            reference_deferred = request.get("defer_reference") is True
             current_only = interactive or reference_deferred
             if current_only:
                 reference = pixels
@@ -1249,10 +1338,7 @@ def main():
                     raise ValueError("拖动预览未生成可交接的 RGB16 像素")
                 records = _write_preview_records(
                     request["directory"], request["token"], pixels, reference, icc,
-                    # The crop editor consumes the current positive only. Its
-                    # positioning image is never used as the A/B reference.
-                    current_only=bool(request.get("crop_source_grid")
-                                      or (request.get("viewport") is not None and reference_deferred)),
+                    current_only=current_only or bool(request.get("crop_source_grid")),
                 )
             if crop_source is not None and can_transport_fit(
                 request, crop_source, crop_source, icc, repair_ready=True,
@@ -1350,11 +1436,18 @@ def main():
                 worker_finished_ns=time.monotonic_ns(),
             )
             delivered = True
-        except PreviewSuperseded as error:
-            event("preview_superseded", token=request.get("token"), message=str(error))
-            emit(type="error", token=request.get("token"), message=str(error), superseded=True)
         except Exception as error:
             token = request.get("token") if isinstance(request, Mapping) else None
+            # The SDK may return a string instead of propagating the tile's
+            # cancellation exception. Classify by the live token, never text.
+            try:
+                incoming.check()
+            except PreviewSuperseded as superseded:
+                error = superseded
+            if isinstance(error, PreviewSuperseded):
+                event("preview_superseded", token=token, message=str(error))
+                emit(type="error", token=token, message=str(error), superseded=True)
+                continue
             failure(
                 "preview_error",
                 error,
@@ -1370,6 +1463,12 @@ def main():
                 message=message,
             )
         finally:
+            native_meters.finish(delivered)
+            screens.finish(delivered)
+            # A transient engine trial is never evidence that the user will
+            # keep the profile. Do not run a blocking GPU probe on its behalf.
+            proxy = isinstance(request, Mapping) and request.get("engine_proxy")
+            _finish_metal_check(incoming, delivered and not proxy)
             if not delivered:
                 for record in records:
                     Path(record["path"]).unlink(missing_ok=True)
@@ -1389,4 +1488,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # SDK stages import .live_worker by name. Run the loop in that same
+    # module, so its cancellation token is visible to every checkpoint.
+    from .live_worker import main as run_worker
+
+    run_worker()

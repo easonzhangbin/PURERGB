@@ -8,9 +8,9 @@ import subprocess
 import numpy as np
 
 from . import BUNDLED_VENDOR, VENDOR_ROOT
-from .engines import check_bundled_revision
+from .engines import CAPABILITIES, check_bundled_revision
 
-NEGPY_SHA = "d8123a9b2a18fdaab5941347a91e402fa936d3dc"
+NEGPY_SHA = CAPABILITIES["native"]["commit"]
 
 
 def sha256(path):
@@ -33,7 +33,7 @@ def check_baseline():
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=source, text=True
     )
     if actual != NEGPY_SHA or dirty:
-        raise ValueError("NegPy must match the clean, pinned 0.68 baseline")
+        raise ValueError("NegPy must match the clean, pinned 0.72.0 baseline")
 
 
 def triplet_decode_config(green, blue):
@@ -58,11 +58,11 @@ def triplet_decode_config(green, blue):
 def open_triplet(
     paths, *, raw_import="legacy-v1", registration_check=None, configure_source=None,
     decode_cache=None, lens_correction=False, chromatic_aberration=False, lens_profile=None,
-    frozen_roles=None,
+    frozen_roles=None, authenticated_inputs=None,
 ):
     from negpy.features.rgbscan.logic import place_triplet
     from .raw_import import (
-        create_processor,
+        create_processor, file_identity,
         probe_for_policy,
         STANDARD_DNG_IMPORT,
         STANDARD_MONO_IMPORT,
@@ -101,10 +101,19 @@ def open_triplet(
         if triplet is None:
             raise ValueError(f"Triplet classification failed: {reason}")
         red, green, blue = triplet.red, triplet.green, triplet.blue
-    records = [
-        {"role": role, "path": p, "sha256": sha256(p)}
-        for role, p in zip("RGB", (red, green, blue))
-    ]
+    # DraftPreview has already verified each digest against its manifest.
+    # Only reuse those in-process receipts while the full file identity matches.
+    reused = {}
+    records = []
+    for role, path in zip("RGB", (red, green, blue)):
+        digest = None
+        if authenticated_inputs and frozen_roles is not None and len(frozen_roles) == 3:
+            expected = frozen_roles[len(records)]["sha256"]
+            identity = authenticated_inputs.get((path, expected))
+            if identity is not None and file_identity(path) == identity:
+                digest = expected
+                reused[path] = identity
+        records.append({"role": role, "path": path, "sha256": digest or sha256(path)})
     if frozen_roles is not None and records != frozen_roles:
         raise ValueError("已导入的通道记录与当前 RAW 不一致，请重新导入")
     config = triplet_decode_config(green, blue)
@@ -121,15 +130,15 @@ def open_triplet(
         document = config.to_dict() if decode_cache is not None else None
         if configure_source is not None:
             config = configure_source(processor, config, records)
-        if decode_cache is not None and decode_cache.records == records:
-            image = decode_cache.restore(processor, document, red, config)
-            if image is not None:
-                return processor, config, image, records
-        image, ir, color_space = processor._load_source_f32(red, config)
-        if decode_cache is not None and decode_cache.records == records:
-            decode_cache.store(
-                processor, document, red, image, ir, color_space
-            )
+        use_cache = decode_cache is not None and decode_cache.records == records
+        image = decode_cache.restore(processor, document, red, config) if use_cache else None
+        restored = image is not None
+        if not restored:
+            image, ir, color_space = processor._load_source_f32(red, config)
+        if any(file_identity(path) != identity for path, identity in reused.items()):
+            raise ValueError("已导入的通道记录与当前 RAW 不一致，请重新导入")
+        if use_cache and not restored:
+            decode_cache.store(processor, document, red, image, ir, color_space)
     except BaseException:
         processor.cleanup()
         processor.destroy_all()

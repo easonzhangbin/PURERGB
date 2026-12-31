@@ -106,6 +106,24 @@ def _matrix(document):
     return flips @ rotation
 
 
+def oriented_source_sample_roi(rectangle, direction, step):
+    """The positive-stride source phase for full orientation then stride.
+
+    For an input axis which runs backwards in output coordinates, the final
+    sample includes the original last pixel, not the origin-aligned reduced
+    grid's last pixel. Shifting that axis by (size-1)%step preserves odd edges.
+    """
+    matrix = _matrix(direction)
+    x0, y0, x1, y1 = rectangle
+    phases = [0, 0]
+    for axis, size in enumerate((x1 - x0, y1 - y0)):
+        signs = matrix[:, axis]
+        sign = next(int(value) for value in signs if value)
+        if sign < 0:
+            phases[axis] = (size - 1) % step
+    return [x0 + phases[0], y0 + phases[1], x1, y1]
+
+
 def _relative_document(saved_document, current_document):
     target = _matrix(current_document) @ _matrix(saved_document).T
     for q in range(4):

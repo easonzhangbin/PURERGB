@@ -6,7 +6,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = (
-    ("negpy", "marcinz606/NegPy", "d8123a9b2a18fdaab5941347a91e402fa936d3dc"),
+    ("negpy", "marcinz606/NegPy", "ef0ef7c270fed3e3ecb025c18f101e794003a631"),
     (
         "cool-colors",
         "rohanpandula/cool-colors",

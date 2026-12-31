@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "新增平场实时高清预览、方向边缘补强与片基残差拉平；任意阶段可直接裁切，切回色彩引擎不再丢失预览。\n"
-            "除尘审核默认关闭检测圈并大幅提升大图绘制、蒙版更新与校验速度；全面升级 macOS 液态玻璃交互。"
+            "已升级至 NegPy 0.72.0，加快三色 RAW 解码、首次调色和适屏预览。\n"
+            "印相选项移到胶片配置旁。部分相纸曲线已更新，重新印相时色调可能变化。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

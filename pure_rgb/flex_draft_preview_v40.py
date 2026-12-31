@@ -25,6 +25,7 @@ from .flex_research_workflow import (
     checked_flex_research_controls,
     render_flex_research_workflow,
 )
+from .output_orientation import oriented_source_sample_roi
 from .tone_study import ICC_SHA256
 
 MODE = "flex-endpoint"
@@ -193,26 +194,6 @@ def verified_tiff_icc(record, expected_sha256=None):
     if _file_identity(path) != before:
         raise ValueError("Flex参考TIFF在认证期间发生变化")
     return icc, before
-
-
-def oriented_source_sample_roi(rectangle, direction, step):
-    """The positive-stride source phase for full orientation then stride.
-
-    For an input axis which runs backwards in output coordinates, the final
-    sample includes the original last pixel, not the origin-aligned reduced
-    grid's last pixel. Shifting that axis by (size-1)%step preserves odd edges.
-    """
-    from .output_orientation import _matrix
-
-    matrix = _matrix(direction)
-    x0, y0, x1, y1 = rectangle
-    phases = [0, 0]
-    for axis, size in enumerate((x1 - x0, y1 - y0)):
-        signs = matrix[:, axis]
-        sign = next(int(value) for value in signs if value)
-        if sign < 0:
-            phases[axis] = (size - 1) % step
-    return [x0 + phases[0], y0 + phases[1], x1, y1]
 
 
 class FlexDraftPreview:

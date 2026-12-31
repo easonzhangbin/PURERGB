@@ -24,7 +24,7 @@ CAPABILITIES = {
         "available": True,
         "experimental": False,
         "input": "NegPy linear source",
-        "commit": "d8123a9b2a18fdaab5941347a91e402fa936d3dc",
+        "commit": "ef0ef7c270fed3e3ecb025c18f101e794003a631",
     },
     "cool-colors-auto": {
         "available": True,

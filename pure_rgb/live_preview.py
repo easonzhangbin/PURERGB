@@ -55,8 +55,13 @@ class LivePreview(QObject):
         self.supersession_timer.setSingleShot(True)
         self.supersession_timer.timeout.connect(self._abandon_stale_worker)
 
-    def invalidate(self, token):
+    def invalidate(self, token, *, warm_recipe=None):
         self.latest, self.pending = token, None
+        # During edit debounce there is no pending render yet. Preserve the
+        # same in-progress decode until submit can check its manifest too.
+        if (warm_recipe is not None and self.active and self.active.get("warm_source")
+                and self._source_context(self.active) == self._source_context({"draft_recipe": warm_recipe})):
+            return
         LivePreview._notify_superseded(self)
 
     def _notify_superseded(self):

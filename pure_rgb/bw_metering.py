@@ -16,7 +16,7 @@ import negpy_core
 
 from negpy.domain.interfaces import PipelineContext
 from negpy.features.exposure import normalization as norm
-from negpy.features.exposure.models import EXPOSURE_CONSTANTS, RenderIntent
+from negpy.features.exposure.models import RenderIntent
 from negpy.features.geometry.models import GeometryConfig
 from negpy.features.lab.models import LabConfig
 from negpy.features.process.models import FADE_CARD_FIELDS, ProcessConfig, ProcessMode
@@ -24,6 +24,7 @@ from negpy.features.retouch.models import RetouchConfig
 from negpy.kernel.system.config import render_scale_factor
 from negpy.services.rendering.engine import DarkroomEngine
 
+from .native_meter_grid import analysis_axes, mask_cells, clip_fractions
 from .density_matrix import DensityWindow, check_density_domain, negpy_window
 from .engines import Analysis
 from .frozen_native_cpu import _config_document
@@ -279,15 +280,13 @@ def _measure(
 
     The area-fraction policy belongs to base metering. A clean reference must
     retain every raw selection pixel and every available complete Native cell;
-    the vendor's bottom/right grid tail is deliberately not a missing cell.
+    the symmetric grid trim is deliberately not a missing cell.
     """
     x0, y0, x1, y1 = roi
     rh, rw = y1 - y0, x1 - x0
-    requested = int(np.ceil(max(rh, rw) / int(EXPOSURE_CONSTANTS["analysis_grid"])))
-    b = requested if requested > 1 and min(rh, rw) >= requested else 1
-    gh, gw = rh // b, rw // b
-    hb, wb = gh * b, gw * b
-    valid = support[:hb, :wb].reshape(gh, b, gw, b).all(axis=(1, 3))
+    _, b, ys, xs = analysis_axes(rh, rw)
+    valid = mask_cells(support, b).all(axis=(1, 3))
+    gh, gw = valid.shape
     retained = int(np.count_nonzero(valid)) * b * b
     _require(
         type(require_full_grid) is bool, "BW grid-completeness policy must be boolean"
@@ -340,11 +339,7 @@ def _measure(
     if full:
         clip = norm.measure_clip_fractions(source, (y0, y1, x0, x1), 0.0)
     else:
-        pixel_support = np.repeat(np.repeat(valid, b, axis=0), b, axis=1)
-        pixels = np.asarray(source[y0 : y0 + hb, x0 : x0 + wb], dtype=np.float32)
-        clip = np.mean(
-            pixels[pixel_support] >= EXPOSURE_CONSTANTS["scan_clip_level"], axis=0
-        )
+        clip = clip_fractions(source[y0:y1, x0:x1], valid, b, ys, xs)
     metrics["scan_clip_fractions"] = tuple(float(v) for v in clip)
     receipt = dict(
         scope=SCOPE,
@@ -353,10 +348,10 @@ def _measure(
         requested_roi=list(roi),
         grid_shape=[gh, gw],
         grid_block_size=b,
-        grid_tail_pixel_area=rh * rw - hb * wb,
+        grid_tail_pixel_area=rh * rw - len(ys) * len(xs),
         require_full_native_grid=require_full_grid,
         raw_roi_support_all=bool(support.all()),
-        native_grid_population_policy="Original complete bxb Native cells; bottom/right ROI tail discarded by original block-median grid",
+        native_grid_population_policy="Original complete bxb Native cells; symmetric ROI trim by original block-median grid",
         complete_valid_cells=int(np.count_nonzero(valid)),
         supported_pixel_area=retained,
         valid_cells_sha256=_pixels(valid),

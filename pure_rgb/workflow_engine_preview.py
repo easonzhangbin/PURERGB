@@ -15,9 +15,13 @@ def receive_engine_preview(window, event, context):
     target, proof = window.display_target, window.proof_space
     binding = {**context, "display_revision": window.display_revision}
     discard = window.live.discard
+    can_show = window._can_show_fit_proxy if context.get("repair_plan_sha256") else window._can_show_tone_frame
 
     def read():
         try:
+            if (window.closing or token != window.token or binding["display_revision"] != window.display_revision
+                    or proof != window.proof_space):
+                return None
             return window.display_cache.get_interactive_image(event["records"][0], target, proof=proof)
         finally:
             discard(event)
@@ -28,8 +32,7 @@ def receive_engine_preview(window, event, context):
             return
         if (image is not None and not image.isNull()
                 and binding["display_revision"] == window.display_revision
-                and proof == window.proof_space and window.canvas.fit_mode and window._can_show_tone_frame()
-                and not window.compare.isChecked()):
+                and proof == window.proof_space and window.canvas.fit_mode and can_show()):
             label = (event.get("preview_quality") or {}).get("label", "快速预览")
             window.canvas.set_interactive_image(image, ENGINES[context["engine"]] + " · " + label)
         if context.get("refine_tone"):
@@ -40,7 +43,7 @@ def receive_engine_preview(window, event, context):
     if token != window.token or not window._preview_recipe_matches(binding):
         discard(event)
         return
-    if target is None or not window.canvas.fit_mode or not window._can_show_tone_frame():
+    if target is None or not window.canvas.fit_mode or not can_show():
         discard(event)
         exact_or_present(token)
         return
@@ -57,7 +60,6 @@ def restore_visible_engine_preview(window):
     if (window.closing or not binding or not canvas.fit_mode or canvas.current is None
             or window.canvas_stack.currentWidget() is not canvas
             or (canvas.photo_lens and canvas.photo_lens.active)
-            or (window.compare.isChecked() and canvas.reference is None)
             or getattr(window, "shown_display", None) != (window.display_revision, window.proof_space)
             or not window._preview_recipe_matches(shown)):
         return False
@@ -77,7 +79,6 @@ def restore_visible_engine_preview(window):
     window.preview_activity.reset()
     window.set_preview_updating(False)
     window.show_preview_notice()
-    window._sync_comparison()
     scopes = getattr(window, "shown_scopes", None)
     window.scope_panel.set_scope_data(scopes)
     window.scope_panel.caption.setText("输出 RGB · 预览取样" if scopes is not None else "输出 RGB · 预览取样更新中")

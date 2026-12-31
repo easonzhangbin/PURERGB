@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from negpy.features.process.logic import triplet_demosaic
 from negpy.services.rendering.image_processor import ImageProcessor
 
 from .raw_validity import plan_standard_crop, StandardCropPlan
@@ -141,6 +142,7 @@ def probe_standard_frame(path):
         FrameProbe,
         _channel_means,
         _scene_signature,
+        _tile_channel_means,
     )
 
     before = file_identity(path)
@@ -150,13 +152,19 @@ def probe_standard_frame(path):
             sizes, (sizes["height"], sizes["width"], 3), user_flip=0, half_size=False
         )
         x0, y0, x1, y1 = plan.visible_roi
-        mosaic = raw.raw_image_visible[y0:y1, x0:x1].astype(np.float32)
-        colors = raw.raw_colors_visible[y0:y1, x0:x1]
+        mosaic = raw.raw_image_visible[y0:y1, x0:x1]
         black = float(np.mean(raw.black_level_per_channel))
-        probe = FrameProbe(
-            means=_channel_means(mosaic, colors, black),
-            signature=_scene_signature(mosaic, black),
-        )
+        pattern = getattr(raw, "raw_pattern", None)
+        if pattern is not None and pattern.size and mosaic.ndim == 2 and np.issubdtype(mosaic.dtype, np.integer):
+            # raw_color uses full sensor coordinates, including the cropped margins.
+            top, left = sizes["top_margin"] + y0, sizes["left_margin"] + x0
+            h, w = pattern.shape
+            tile = np.array([[raw.raw_color(top + r, left + c) for c in range(w)]
+                             for r in range(h)], dtype=np.uint8)
+            means = _tile_channel_means(mosaic, tile, black)
+        else:
+            means = _channel_means(mosaic, raw.raw_colors_visible[y0:y1, x0:x1], black)
+        probe = FrameProbe(means=means, signature=_scene_signature(mosaic, black))
     if file_identity(path) != before:
         raise ValueError("RAW changed during triplet classification")
     return probe
@@ -248,7 +256,7 @@ class StandardRawProcessor(ImageProcessor):
 
         pixels, metadata = ImageProcessor._decode_sensor_rgb(
             self, path, True, fast=False, wb_override=[1, 1, 1, 1],
-            demosaic=params.process.demosaic_export,
+            demosaic=triplet_demosaic(params.process.demosaic_export),
             positive_decode=positive_decode(params.process), highlight_mode=0,
         )
         if (pixels.dtype != np.uint16 or pixels.shape != plan.source_shape
@@ -446,7 +454,7 @@ class StandardRawProcessor(ImageProcessor):
                 "highlight_reconstruction": 0,
                 "half_size": False,
                 "user_flip": 0,
-                "demosaic": str(params.process.demosaic_export),
+                "demosaic": str(triplet_demosaic(params.process.demosaic_export)),
             },
             "raw_files_modified": False,
             "LibRaw_decoder_patched": False,

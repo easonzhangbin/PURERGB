@@ -466,7 +466,7 @@ def test_resident_socket_loss_falls_back_on_current_pixels(case, monkeypatch):
         worker.close()
 
 
-def test_already_exited_resident_child_restarts_on_current_pixels(case, monkeypatch):
+def test_already_exited_resident_child_uses_verified_file_fallback(case, monkeypatch):
     from pure_rgb.repair_preview_worker import RepairPreviewWorker
 
     worker = RepairPreviewWorker()
@@ -474,13 +474,124 @@ def test_already_exited_resident_child_restarts_on_current_pixels(case, monkeypa
     expected, proof = replay.replay_pixels(pixels, icc, plan, directory=case["root"])
     try:
         worker.heal(*replay._verified_plan(plan)[1:3], case["old"], case["mask"], None)
+        # Force the already-exited state independently of socket EOF timing.
         original = worker.process
-        worker.connection.shutdown(2)
+        original.kill()
         original.wait(timeout=5)
-        monkeypatch.setattr(replay, "_file_repair", lambda *args: pytest.fail("A fresh child should serve this frame"))
+        calls = []
+        repair = replay._file_repair
+
+        def fallback(*args):
+            calls.append(1)
+            return repair(*args)
+
+        monkeypatch.setattr(replay, "_file_repair", fallback)
         actual, evidence = replay.replay_pixels(pixels, icc, plan, directory=case["root"], preview_worker=worker)
-        assert worker.process is not original and worker.process.poll() is None
+        assert worker.process is None and calls == [1]
         np.testing.assert_array_equal(actual, expected)
         assert evidence == proof
     finally:
         worker.close()
+
+
+def test_repeated_fit_uses_only_verified_sparse_repairs(case, monkeypatch):
+    from pure_rgb.repair_preview_worker import RepairPreviewWorker
+
+    worker = RepairPreviewWorker()
+    calls = []
+    heal = worker.heal
+
+    def counted(*args):
+        calls.append(1)
+        return heal(*args)
+
+    monkeypatch.setattr(worker, "heal", counted)
+
+    def frame(image, profile=case["icc"]):
+        return replay.replay_pixels(image, profile, case["plan"], directory=case["root"], preview_worker=worker)
+
+    try:
+        image = case["pixels"]
+        first, proof = frame(image)
+        expected = first.copy()
+        first[:] = 0
+        second, other = frame(image.copy())
+        np.testing.assert_array_equal(second, expected)
+        assert proof == other and len(calls) == 1
+        assert len(next(iter(worker.patches.values()))[0]) == 16 * 6
+        changed = image.copy()
+        changed[0, 0] += 1
+        frame(changed)
+        frame(image, case["icc"] + b"new profile")
+        assert len(calls) == 3
+        tifffile.imwrite(case["plan"]["mask_path"], np.zeros((64, 64), np.uint8))
+        with pytest.raises(ValueError):
+            frame(image)
+    finally:
+        worker.close()
+    assert not worker.patches
+
+
+def test_patch_history_survives_session_release_but_is_bound_to_review(case, monkeypatch):
+    from pure_rgb.repair_preview_worker import RepairPreviewWorker
+
+    worker = RepairPreviewWorker()
+    options = dict(directory=case["root"], preview_worker=worker)
+    image, icc = case["pixels"], case["icc"]
+    plan = case["plan"]
+    try:
+        expected, proof = replay.replay_pixels(image, icc, plan, **options)
+        process = worker.process
+        worker.release_session()
+        assert process.poll() is not None and worker.process is None
+        assert worker.connection is None and worker.mapped_mask is None
+        # A different review may share identical pixels, mask and ICC.
+        receipt = case["root"] / "other-review.json"
+        receipt.write_bytes(Path(plan["receipt_path"]).read_bytes())
+        other = dict(plan, receipt_path=str(receipt))
+        _, other_proof = replay.replay_pixels(image, icc, other, **options)
+        assert worker.process is not None and other_proof["plan_hash"] != proof["plan_hash"]
+        worker.release_session()
+        monkeypatch.setattr(worker, "heal", lambda *args: pytest.fail("repeated repair"))
+        monkeypatch.setattr(replay, "_file_repair", lambda *args: pytest.fail("file fallback"))
+        actual, evidence = replay.replay_pixels(image, icc, plan, **options)
+        np.testing.assert_array_equal(actual, expected)
+        assert evidence == proof
+        Path(plan["receipt_path"]).write_bytes(b"{}")
+        with pytest.raises(ValueError):
+            replay.replay_pixels(image, icc, plan, **options)
+    finally:
+        worker.close()
+    assert not worker.patches
+
+
+@pytest.mark.parametrize("budget, expected", [(16 * 6 * 5, 5), (1024 * 1024, 16), (0, 0)])
+def test_sparse_patch_budget_covers_multiple_grids_and_evicts_lru(case, monkeypatch, budget, expected):
+    from pure_rgb.repair_preview_worker import RepairPreviewWorker
+
+    worker = RepairPreviewWorker()
+    monkeypatch.setenv("PURE_RGB_PREVIEW_CACHE_BYTES", str(budget))
+    calls = []
+
+    def heal(root, stamp, pixels, mask, checkpoint):
+        calls.append(1)
+        result = pixels.copy()
+        result[mask != 0] = 0
+        return result, dict(algorithm="test")
+
+    def frame(index):
+        pixels = case["pixels"].copy()
+        pixels[0, 0, 0] += index
+        replay.replay_pixels(pixels, case["icc"], case["plan"],
+                             directory=case["root"], preview_worker=worker)
+
+    monkeypatch.setattr(worker, "heal", heal)
+    for index in range(expected + 1):
+        frame(index)
+    assert len(worker.patches) == expected
+    assert sum(len(data) for data, _ in worker.patches.values()) <= budget
+    for index in range(1, expected + 1):
+        frame(index)
+    assert len(calls) == expected + 1
+    frame(0)
+    assert len(calls) == expected + 2

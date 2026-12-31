@@ -471,7 +471,9 @@ class DraftPreview:
                     return straightened
                 self.output_size = size
         else:
-            saved = self._saved_measurement_review(request, recipe, mode)
+            saved = self._saved_native_fit(request, recipe, mode)
+            if saved is None:
+                saved = self._saved_measurement_review(request, recipe, mode)
             if saved is None:
                 saved = self._saved_orientation(request, recipe, mode)
             if saved is None and (not request.get("full_resolution")
@@ -678,7 +680,8 @@ class DraftPreview:
                 reference = sample_oriented(reference, None, direction, step)
             self._validate(request)
             _verified_anchor_pixels(anchor, check_only=True)
-            return np.array(current, copy=True), np.array(reference, copy=True), icc
+            result = np.array(current, copy=True)
+            return result, result if reference is current else np.array(reference, copy=True), icc
         current = self._finish(before, recipe, mode)
         reference = current if defer_comparison(self) else self._reference(before, rectangle, recipe, mode, icc)
         if current.shape != reference.shape:
@@ -686,13 +689,11 @@ class DraftPreview:
         step = 1 if full else max(1, int(np.ceil(max(current.shape[:2]) / 1400)))
         self.sample_step = step
         # Return owned samples, so callers cannot mutate a retained anchor.
-        result = tuple(
-            np.array(sample_oriented(image, None, direction, step), copy=True)
-            for image in (current, reference)
-        )
+        result = np.array(sample_oriented(current, None, direction, step), copy=True)
+        other = result if reference is current else np.array(sample_oriented(reference, None, direction, step), copy=True)
         self._validate(request)
         _verified_anchor_pixels(anchor, check_only=True)
-        return result[0], result[1], icc
+        return result, other, icc
 
     def _saved_neutral_eligible(self, anchor_recipe, mode):
         """A full saved output with identity finishing is already the anchor."""
@@ -782,6 +783,38 @@ class DraftPreview:
                   output_size=self.output_size)
         return frame
 
+    def _saved_native_fit(self, request, recipe, mode):
+        """Show the same authenticated saved print before and after an edit."""
+        history = getattr(self, "native_screens", None)
+        if (history is None or mode != "native" or recipe != self.recipe or not self.output_size
+                or request.get("tone_edit") or request.get("release_priority")
+                or not _saved_color_valid(self.manifest, mode)):
+            return None
+        record = self.manifest["results"].get(mode)
+        if (not record or record.get("shape") != [*reversed(self.output_size), 3]
+                or record.get("icc_sha256") != self.manifest.get("icc_sha256")):
+            return None
+        key = history.key(self, request)
+        if key is None:
+            return None
+        from .preview_data import verified_display_samples
+
+        identity = _identity(record["path"])
+        key = ("saved", key, identity)
+        self.sample_step = max(1, (max(self.output_size) + 1399) // 1400)
+        frame = history.restore(key, self, request)
+        if frame is None:
+            pixels, icc, _ = verified_display_samples(record, self.sample_step)
+            if hashlib.sha256(icc).hexdigest() != record["icc_sha256"]:
+                raise ValueError("已保存画面的 ICC 与清单不一致")
+            defer_comparison(self)
+            self.metering_receipt = self._metering_receipt(self.manifest, mode)
+            history.stage(key, self, pixels, icc)
+            frame = pixels, pixels, icc
+        if _identity(record["path"]) != identity:
+            raise ValueError("读取预览时已保存画面发生变化")
+        return frame
+
     def _saved_measurement_review(self, request, recipe, mode):
         """Review source-density contours over the authenticated, already finished print."""
         if (not request.get("review_zonal_highlights") or mode != "native"
@@ -828,7 +861,9 @@ class DraftPreview:
         x0, y0, x1, y1 = rectangle
         if not (a <= x0 < x1 <= c and b <= y0 < y1 <= d):
             return None
-        pixels, icc = verified_pixels(self.manifest["results"][mode])
+        from .output_orientation_cache import _saved_frame
+
+        pixels, icc = _saved_frame(self, mode)
         pixels = orient_reference(pixels, self.recipe.get("output_orientation"), None)
         if pixels.shape[:2] != (d - b, c - a):
             raise ValueError("已保存裁切画布与冻结来源不一致")
@@ -840,7 +875,8 @@ class DraftPreview:
             view, None, recipe.get("output_orientation"), self.sample_step
         )
         self.reference_label = "已保存版本"
-        return np.array(current, copy=True), np.array(current, copy=True), icc
+        result = np.array(current, copy=True)
+        return result, result if defer_comparison(self) else result.copy(), icc
 
     @staticmethod
     def _metering_receipt(manifest, mode):

@@ -140,7 +140,7 @@ def confirmed_crop_preview(window):
     from .selection_mapping_v43 import SelectionMapping
 
     canvas = window.canvas
-    if (window.tasks.busy or not canvas.current or not canvas.fit_mode or canvas.split or window.compare.isChecked()
+    if (window.tasks.busy or not canvas.current or not canvas.fit_mode or canvas.split
             or (canvas.photo_lens is not None and canvas.photo_lens.active)):
         return None
     context = locator_context(window)
@@ -194,7 +194,7 @@ def show_straighten_feedback(window, recipe):
     canvas, photo = window.canvas, window.current_photo()
     shown = window.shown_context or {}
     image = canvas.current
-    if (image is None or not canvas.fit_mode or canvas.split or window.compare.isChecked()
+    if (image is None or not canvas.fit_mode or canvas.split
             or (canvas.photo_lens and canvas.photo_lens.active)
             or window.canvas_stack.currentWidget() is not canvas
             or not photo or shown.get("photo") != photo["id"] or shown.get("engine") != photo["engine"]
@@ -271,6 +271,37 @@ def _sample_crop_grid(pixels, source, target, step):
     return sampled
 
 
+def _cached_grid(window, record, sample_step, source_step):
+    """Only pre-display RGB16 is eligible. Never crop a proofed QImage."""
+    from .preview_fit_transport import MAX_FIT_EDGE
+
+    if "outside_mask_changed_pixels" in record or record.get("repair_replay"):
+        return None
+    cached = window.display_cache.cached_rgb16(record, source_step=source_step)
+    if cached is None:
+        return None
+    pixels, icc = cached
+    stride = math.ceil(max(pixels.shape[:2]) / MAX_FIT_EDGE)
+    return dict(pixels=pixels[::stride, ::stride], icc=icc, sample_step=sample_step * source_step * stride)
+
+
+def _visible_source_grid(window, context):
+    if context["locator_role"] != "crop" or context["repair_plan"] or context["repair_source_view"]:
+        return None
+    lease = window.snapshot_store.acquire()
+    if lease is None:
+        return None
+    try:
+        bound = lease.context
+        if (bound.get("repair_plan_sha256") or (bound.get("preview_quality") or {}).get("approximate")
+                or any(bound.get(k) != context[k] for k in ("photo", "engine", "recipe"))):
+            return None
+        record = lease.current
+        return _cached_grid(window, record, lease.sample_step, record.get("display_source_step", 1))
+    finally:
+        lease.release()
+
+
 def submit_crop_fit_preview(window):
     """Submit a small, colour-matched crop/straighten preview without RAW processing."""
     from types import SimpleNamespace
@@ -289,7 +320,7 @@ def submit_crop_fit_preview(window):
     cached_context = cache.get("context", {})
     grid = cache.get("source_grid")
     if (not grid or not photo or window.tasks.busy or window.geometry_role is not None
-            or not canvas.fit_mode or not canvas.current or canvas.split or window.compare.isChecked()
+            or not canvas.fit_mode or not canvas.current or canvas.split
             or (canvas.photo_lens and canvas.photo_lens.active)
             or cached_context.get("photo") != photo["id"] or cached_context.get("engine") != photo["engine"]):
         return False
@@ -310,9 +341,8 @@ def submit_crop_fit_preview(window):
         return False
     window.preview_timer.stop()
     window.preview_scopes.cancel()
-    window.token += 1
+    window._invalidate_edited_frame()
     token = window.token
-    window.live.invalidate(token)
     window.preview_activity.start(token, "正在更新裁切与拉直预览…", stage="display", quiet_for=.18)
     context = window.preview_context(recipe=recipe, repair_plan=repair)
     context.update(output_size=size, reference_deferred=True, preview_quality=dict(
@@ -445,11 +475,23 @@ def request_crop_frame(window):
             and shown.get("repair_plan_sha256") == (repair["receipt_sha256"] if repair else None)):
         window.preview_timer.stop()
         scopes = getattr(getattr(window, "scope_panel", None), "scope_data", None)
-        _install(window, window.canvas.current, context, scope_data=scopes)
+        _install(window, window.canvas.current, context, scope_data=scopes,
+                 source_grid=_visible_source_grid(window, context))
         _finished(window, window.token)
         return True
     pending = getattr(window, "crop_locator_pending", None)
     if pending and pending["key"] == context["key"] and pending["token"] == window.token:
+        return True
+    # Opening the editor during an uncropped base render must not replace
+    # that render with an identical locator and then render it again on exit.
+    base = window.preview_contexts.get(window.token) or {}
+    if (context["locator_role"] == "crop" and not repair and not context["repair_source_view"]
+            and not base.get("crop_locator") and not base.get("engine_proxy")
+            and base.get("recipe") == context["recipe"] and window._preview_recipe_matches(base)
+            and any(job and job["token"] == window.token
+                    and not any(job.get(key) for key in ("interactive_edge", "warm_source", "viewport", "full_resolution"))
+                    for job in (window.live.active, window.live.pending))):
+        window._crop_waiting_for_base = window.token
         return True
     from .workflow_crop_saved import saved_full_source_record
 
@@ -459,9 +501,8 @@ def request_crop_frame(window):
              if context["locator_role"] == "crop" and not context["repair_plan"] else None)
     window.preview_timer.stop()
     window._failed_preview = False
-    window.token += 1
+    window._invalidate_edited_frame()
     token = window.token
-    window.live.invalidate(token)
     context["generation"] = token
     window.preview_contexts[token] = context
     window.preview_contexts = {key: value for key, value in window.preview_contexts.items()
@@ -483,7 +524,7 @@ def request_crop_frame(window):
     window.live.submit(dict(token=token, manifest=str(manifest), manifest_sha256=sha256(manifest),
                             mode=RESULT_MODES[context["engine"]], draft_recipe=context["recipe"],
                             controls=_controls(context["recipe"], RESULT_MODES[context["engine"]]),
-                            full_resolution=False, crop_locator=True, repair_plan=repair,
+                            full_resolution=False, crop_locator=True, defer_reference=True, repair_plan=repair,
                             **({"crop_source_grid": True} if context["locator_role"] == "crop" else {})))
     window.status_message("正在按当前 " + ENGINES[context["engine"]] + " 调色准备完整正像…")
     return True
@@ -521,6 +562,8 @@ def display_crop_record(window, token, record, context, *, sample_step=1, tempor
 
     def read():
         try:
+            if window.closing or token != window.token:
+                return None
             metering = read_preview_metering(temporary) if temporary else None
             result = window.display_cache.get_image(record, target, proof=proof,
                 sample_step=sample_step, source_step=source_step, include_scopes=want_scopes,
@@ -533,7 +576,11 @@ def display_crop_record(window, token, record, context, *, sample_step=1, tempor
             source_grid = None
             if not reference and context["locator_role"] == "crop":
                 source = (temporary or {}).get("crop_source") or (None if context["repair_plan"] else record)
-                if source is not None and source.get("transport") == FIT_TRANSPORT:
+                if source is record and not any(direction.get(k) for k in (
+                    "quarter_turns", "flip_horizontal", "flip_vertical",
+                )):
+                    source_grid = _cached_grid(window, record, sample_step, source_step)
+                if source_grid is None and source is not None and source.get("transport") == FIT_TRANSPORT:
                     try:
                         pixels, icc = read_fit_record(source)
                         pixels = sample_oriented(pixels, saved_direction, context["recipe"].get("output_orientation"))
@@ -543,7 +590,7 @@ def display_crop_record(window, token, record, context, *, sample_step=1, tempor
                         from .diagnostics import event
 
                         event("crop_source_grid_invalid", token=token, message=str(error))
-                elif source is not None and not temporary and shape:
+                elif source_grid is None and source is not None and not temporary and shape:
                     # A saved whole-frame TIFF remains an authenticated source.
                     # Read its bounded display grid on demand, once per locator.
                     step = max(1, math.ceil(max(shape[:2]) / MAX_FIT_EDGE))
@@ -556,7 +603,7 @@ def display_crop_record(window, token, record, context, *, sample_step=1, tempor
     work = Work(token, read)
 
     def shown(result_token, result):
-        if result_token != window.token or not _matches(window, context):
+        if result is None or result_token != window.token or not _matches(window, context):
             return
         try:
             image, scopes, metering, source_grid = result

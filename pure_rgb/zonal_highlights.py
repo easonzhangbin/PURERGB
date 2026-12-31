@@ -266,19 +266,16 @@ def legacy_highlight_evidence(source, window, *, matrix=None):
 
 
 def smart_highlight_evidence(source, roi, window, support, config):
-    from negpy.features.exposure.models import EXPOSURE_CONSTANTS
     from negpy.features.exposure.normalization import effective_crosstalk_matrix
+    from .native_meter_grid import analysis_axes
 
     x0, y0, x1, y1 = roi
-    width, height = x1 - x0, y1 - y0
-    side = math.ceil(max(width, height) / EXPOSURE_CONSTANTS["analysis_grid"])
-    if min(width, height) < side:
-        side = 1
+    _, _, ys, xs = analysis_axes(y1 - y0, x1 - x0)
     rejected = []
-    if width % side:
-        rejected.append((x1 - width % side, y0, x1, y1))
-    if height % side:
-        rejected.append((x0, y1 - height % side, x1, y1))
+    for x in np.setdiff1d(np.arange(x1 - x0), xs, assume_unique=True):
+        rejected.append((x0 + x, y0, x0 + x + 1, y1))
+    for y in np.setdiff1d(np.arange(y1 - y0), ys, assume_unique=True):
+        rejected.append((x0, y0 + y, x1, y0 + y + 1))
     matrix = (
         effective_crosstalk_matrix(config.process, config.process.process_mode)
         if config is not None

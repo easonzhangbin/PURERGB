@@ -111,6 +111,60 @@ def write_capture_proxy(directory, manifest, source, processor):
                 pass
 
 
+def _receipt_path(owner):
+    from . import decoded_cache
+
+    directory = decoded_cache._directory()
+    if (directory is None or not decoded_cache._enabled() or not decoded_cache._budget_bytes()
+            or not getattr(owner, "digest", None) or getattr(owner, "offline_raw_paths", ())):
+        return None
+    # Separate from the imported run. Never trust a digest supplied alongside
+    # an unsigned proxy, and never mutate the saved render manifest.
+    key = sha256(json.dumps([str(owner.path), owner.digest], ensure_ascii=True).encode()).hexdigest()
+    return directory / f"capture-{key}.sha256"
+
+
+def known_capture_digest(owner):
+    try:
+        path = _receipt_path(owner)
+        if path is not None and not path.is_symlink() and path.is_file():
+            with path.open("rb") as stream:
+                value = stream.read(65)
+            if len(value) == 64 and all(c in b"0123456789abcdef" for c in value):
+                return value.decode("ascii")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def upgrade_capture(owner, source, processor):
+    """Persist only the digest produced by a full, verified source render."""
+    previous = known_capture_digest(owner)
+    if previous and read_capture_proxy(owner.path.parent, owner.manifest, attested_digest=previous):
+        return previous
+    digest = write_capture_proxy(owner.path.parent, owner.manifest, source, processor)
+    if not digest:
+        return None
+    temporary = None
+    try:
+        path = _receipt_path(owner)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, prefix=".decoded-cache-tmp-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(digest.encode("ascii"))
+            temporary.replace(path)
+    except OSError as exc:
+        event("native_capture_receipt_skipped", reason=type(exc).__name__)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return digest
+
+
 def capture_binding_for_display(owner):
     # Transport-only and in-memory sessions need no persistent capture sidecar.
     manifest = getattr(owner, "manifest", None)
@@ -119,6 +173,8 @@ def capture_binding_for_display(owner):
         return None
     digest = manifest.get("native_capture_proxy_sha256") or getattr(getattr(owner, "density_preview", None),
                                                                    "capture_digest", None)
+    if not digest:
+        digest = known_capture_digest(owner)
     inputs = getattr(owner, "authenticated_inputs", None)
     if not digest or not getattr(owner, "digest", None) or inputs is None:
         return None

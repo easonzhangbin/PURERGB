@@ -60,7 +60,9 @@ def _has_write_space(directory, required):
 
 def _decoder_stamp():
     try:
-        return version("rawpy")
+        from .native import NEGPY_SHA
+
+        return f"{version('rawpy')}:{NEGPY_SHA}"
     except PackageNotFoundError:
         return None
 
@@ -616,7 +618,9 @@ def _evict_overflow(directory, budget):
         # our old files, leaving active writes and unrelated files untouched.
         transient = path.name.startswith((".decoded-cache-tmp-", ".prewarm-marker-"))
         marker = path.name.startswith("prewarm-") and path.suffix == ".json"
-        if (transient or marker) and not path.is_symlink():
+        receipt = (path.name.startswith("capture-") and path.suffix == ".sha256" and len(path.stem) == 72
+                   and all(c in "0123456789abcdef" for c in path.stem[8:]))
+        if (transient or marker or receipt) and not path.is_symlink():
             try:
                 max_age = (24 if transient else 30 * 24) * 60 * 60
                 if path.is_file() and path.stat().st_mtime < now - max_age:

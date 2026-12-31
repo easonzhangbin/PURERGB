@@ -83,10 +83,15 @@ def generated_standard_input(tmp_path, monkeypatch):
     )
 
     def open_generated(selected_paths, *, raw_import="legacy-v1",
-                       configure_source=None, decode_cache=None, frozen_roles=None):
+                       configure_source=None, decode_cache=None, frozen_roles=None, authenticated_inputs=None):
         assert selected_paths == paths
         if frozen_roles is not None:
             assert frozen_roles == inputs
+        if authenticated_inputs is not None:
+            from pure_rgb.raw_import import file_identity
+
+            for record in inputs:
+                assert authenticated_inputs[record["path"], record["sha256"]] == file_identity(record["path"])
         processor = factory(raw_import)
         document = config.to_dict() if decode_cache is not None else None
         initial_config = (

@@ -416,7 +416,28 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
         save_mask()
         return pixels, {**provenance, "changed_pixels": 0, "algorithm": "empty-mask"}
     on_progress({"type": "progress", "fraction": 0, "message": "核验已确认除尘计划"})
-    if preview_worker is not None:
+    # Keep only sparse, verified RGB16 replacements for repeated screen
+    # frames. The input hash includes all donor pixels, not just the mask.
+    patches = getattr(preview_worker, "patches", None) if mask_destination is None else None
+    cached = None
+    if patches is not None:
+        from .output_orientation_cache import cache_budget_bytes
+        from .diagnostics import event
+
+        budget = min(1024 * 1024, cache_budget_bytes())
+        if count * 6 <= budget // 4:
+            key = (_hash_value(provenance), _pixel_hash(sampled), backend_stamp)
+            cached = patches.get(key)
+            event("repair_preview_patch", hit=cached is not None, mask_pixels=count)
+        else:
+            patches = None
+    if cached is not None:
+        patch, result = cached
+        patches.move_to_end(key)
+        actual = pixels.copy()
+        actual[sampled != 0] = np.frombuffer(patch, dtype=np.uint16).reshape(-1, 3)
+        result = deepcopy(result)
+    elif preview_worker is not None:
         try:
             actual, result = preview_worker.heal(root, backend_stamp, pixels, sampled, checkpoint)
         except (OSError, UnicodeError, json.JSONDecodeError):
@@ -440,6 +461,14 @@ def replay_pixels(pixels, icc, plan, *, directory, output_size=None, sample_step
     if checkpoint is not None:
         checkpoint()
     save_mask()
+    if patches is not None and cached is None:
+        patches[key] = actual[sampled != 0].tobytes(), deepcopy(result)
+        # A crop and its quick grid, comparison and viewport can exceed
+        # four entries while using only a fraction of the byte budget.
+        size = sum(len(data) for data, _ in patches.values())
+        while len(patches) > 16 or size > budget:
+            _, (evicted, _) = patches.popitem(last=False)
+            size -= len(evicted)
     return actual, provenance
 
 

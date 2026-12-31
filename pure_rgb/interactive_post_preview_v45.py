@@ -90,7 +90,7 @@ def render_interactive_post(owner, request, recipe, mode):
     size = exact_output_size(recipe, owner.manifest["source_shape"], owner.manifest["roi"], mode)
     sampled_size = [(value + step - 1) // step for value in size]
     current = _screen_shape(orient_codes(current, direction), sampled_size)
-    if dragging:
+    if dragging or request.get("defer_reference"):
         reference = current
     else:
         reference, _ = post_codes(reference, _geometry_document(recipe, mode),

@@ -75,7 +75,7 @@ def detect_picture(image, inset=AUTO_PICTURE_INSET):
     rect = resolve_meter_rect(image, GeometryConfig(), APP_CONFIG.preview_render_size)
     box, inner = normalized_box(rect, image.shape, inset)
     return {
-        "method": "NegPy 0.68 resolve_meter_rect, image mode",
+        "method": "NegPy 0.72 resolve_meter_rect, image mode",
         "coordinate_space": "EXIF-oriented merged linear source; half-open xyxy",
         "detected_picture_roi": box,
         "analysis_roi": inner,

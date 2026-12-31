@@ -221,7 +221,7 @@ def align_highlight_reference(recipe, rectangle):
         or recipe.get("source_mode") == "bw-single-v1"
     ):
         return list(rectangle)
-    from .native_masked_meters import EXPOSURE_CONSTANTS
+    from negpy.features.exposure.models import EXPOSURE_CONSTANTS
 
     x0, y0, x1, y1 = rectangle
     while True:

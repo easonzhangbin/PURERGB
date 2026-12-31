@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from copy import deepcopy
-from functools import cache
+from functools import cache, lru_cache
 import json
 import math
 from pathlib import Path
@@ -367,14 +367,32 @@ def apply_border_base_flatten(linear_rgb, strength=1.0):
     x0 = np.floor(xi).astype(np.int32)
     x1 = np.minimum(x0 + 1, gw - 1)
     wx = (xi - x0)[None, :, None]
-    # Pre-interpolate horizontally on the compact (gh, w, 3) strip once (~96 rows),
-    # then blend vertically in 256-row cache-hot blocks (<18 MB peak transient RAM on 24MP).
-    horiz = gain_grid[:, x0] * (1.0 - wx) + gain_grid[:, x1] * wx
-    step = 256
-    for start in range(0, h, step):
-        end = min(h, start + step)
-        g_chunk = horiz[y0[start:end]] * (1.0 - wy[start:end]) + horiz[y1[start:end]] * wy[start:end]
-        np.multiply(src[start:end], g_chunk, out=out[start:end])
+    # Rows in a given grid cell share the same two horizontal gain rows.
+    # Broadcast those rows instead of gathering full-width copies per pixel.
+    # Preserve the original float64 weights and interpolation order exactly.
+    horiz = np.ascontiguousarray(gain_grid[:, x0] * (1.0 - wx) + gain_grid[:, x1] * wx)
+    cuts = np.r_[0, np.flatnonzero(np.diff(y0)) + 1, h]
+
+    def render_rows(start, stop):
+        upper, lower = horiz[y0[start]], horiz[y1[start]]
+        for row in range(start, stop, 8):
+            block = slice(row, min(row + 8, stop))
+            gain = upper * (1.0 - wy[block]) + lower * wy[block]
+            np.multiply(src[block], gain, out=out[block])
+
+    workers = 1
+    if h * w >= 4_000_000:
+        from .raw_import import _raw_decode_workers
+
+        workers = _raw_decode_workers(src.shape)
+    if workers == 1:
+        for start, stop in zip(cuts, cuts[1:]):
+            render_rows(start, stop)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            list(executor.map(render_rows, cuts, cuts[1:]))
     return out
 
 
@@ -418,6 +436,24 @@ def _register_render_gain(gain):
 
 
 def capture_info(path):
+    # Keep only EXIF and sensor dimensions. Mapping and calibration validation
+    # still run for each reference, even when the RAW itself has not changed.
+    from .raw_import import file_identity
+
+    path = str(path)
+    identity = file_identity(path)
+    result = _cached_capture_info(path, identity)
+    if file_identity(path) != identity:
+        raise ValueError("读取平场相机信息时 RAW 已变化")
+    return deepcopy(result)
+
+
+@lru_cache(maxsize=48)
+def _cached_capture_info(path, identity):
+    return _read_capture_info(path)
+
+
+def _read_capture_info(path):
     from negpy.infrastructure.loaders.helpers import read_exif_from_file
     import rawpy
 
@@ -685,11 +721,13 @@ def prepare_calibration(calibration, directory, targets=()):
             if sha256(gain_path) != digest:
                 raise ValueError("已冻结的平场增益文件发生变化")
         else:
+            from negpy.features.process.models import DemosaicMode
             from negpy.services.rendering.image_processor import ImageProcessor
 
             capture = capture_info(path)
             pixels, metadata = ImageProcessor(use_gpu=False)._decode_sensor_rgb(
-                str(path), True, wb_override=[1, 1, 1, 1], highlight_mode=0
+                str(path), True, wb_override=[1, 1, 1, 1], highlight_mode=0,
+                demosaic=DemosaicMode.AHD,
             )
             if pixels.dtype != np.uint16:
                 raise ValueError("RAW 平场解码未返回原生线性 RGB16")
@@ -699,7 +737,7 @@ def prepare_calibration(calibration, directory, targets=()):
             capture["sensor_shape"] = list(pixels.shape)
             provenance = {
                 "version": 1,
-                "algorithm": "NegPy-0.68-compute_gain-sensor-v1",
+                "algorithm": "NegPy-0.72-compute_gain-sensor-v1",
                 "source": {"path": str(path), "sha256": source_digest},
                 "capture": capture,
                 "orientation": int(metadata.get("orientation", 1)),

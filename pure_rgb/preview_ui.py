@@ -186,6 +186,7 @@ class Work(QRunnable):
 class Canvas(QWidget):
     zoom_changed = pyqtSignal(float)
     full_resolution_requested = pyqtSignal()
+    returning_to_fit = pyqtSignal()
     detail_requested = pyqtSignal(object)
     detail_reused = pyqtSignal()
 
@@ -600,6 +601,7 @@ class Canvas(QWidget):
             self.last = None
             actual_zoom = self.sample_scale / self.devicePixelRatioF()
             if not self.fit_mode and abs(self.zoom - actual_zoom) < 1e-6:
+                self.returning_to_fit.emit()
                 self.fit()
             else:
                 self.actual(event.position())
@@ -1025,7 +1027,7 @@ class PreviewWindow(QMainWindow):
         )
         self.mode_note.setText(
             {
-                "native": "NegPy 0.68 原生呈现。",
+                "native": "NegPy 0.72 原生呈现。",
                 "cool-shared-rgb": "公开密度算法 + 共同 RGB 曲线。\n非 Nikon 原厂精确复现。",
                 "flex-endpoint": "Flex 研究适配 + 端点曲线。\n合成 profile，非 X5 原厂模式。",
             }[self.mode]

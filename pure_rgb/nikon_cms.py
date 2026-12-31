@@ -12,7 +12,8 @@ import sys
 
 import numpy as np
 
-from .engines import ROOT, check_reference_sources
+from .engines import check_reference_sources
+from .nikon_resource_probe import DEFAULT_VENDOR
 
 INPUT_DOMAIN = "nikon-ls5000-c41-after-bound-builder-and-fixed-rgb16"
 
@@ -26,8 +27,11 @@ class CMSResult:
 
 @lru_cache(maxsize=1)
 def _model(threads):
+    from .nikon_research_workflow import checked_nikon_resources
+
     check_reference_sources()
-    source = str(ROOT / "vendor/cool-colors")
+    checked_nikon_resources()
+    source = str(DEFAULT_VENDOR)
     if source not in sys.path:
         sys.path.insert(0, source)
     from nikon_cml4 import PortableNikonCML4

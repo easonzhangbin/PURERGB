@@ -33,9 +33,7 @@ def _specs():
         "shadow_density",
         "highlight_density",
         "toe",
-        "toe_width",
         "shoulder",
-        "shoulder_width",
         "dye_separation",
         "separation_damping",
         *(
@@ -48,8 +46,6 @@ def _specs():
             for field in (
                 "toe",
                 "shoulder",
-                "toe_width",
-                "shoulder_width",
                 "dye_separation",
             )
             for channel in ("red", "green", "blue")

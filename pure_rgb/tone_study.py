@@ -314,7 +314,7 @@ if __name__ == "__main__":
     parser.add_argument("batch")
     parser.add_argument("--output", default=str(ROOT / "outputs"))
     parser.add_argument(
-        "--density", choices=("negpy-0.68", "percentile-0.5-99.5"), default="negpy-0.68"
+        "--density", choices=("negpy-0.72", "negpy-0.68", "percentile-0.5-99.5"), default="negpy-0.72"
     )
     args = parser.parse_args()
     print(run(args.batch, args.output, args.density))

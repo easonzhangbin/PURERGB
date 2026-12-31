@@ -185,24 +185,33 @@ class NikonDraftPreview:
         resources = checked_nikon_resources()
         previous_reads = self.source_reads
         reference, icc, step, rectangle = self._source(recipe, full, sample_step_override)
-        slot = "cms"
+        document = recipe["nikon_research_controls"]
+
+        def cms_key(grid, stride):
+            return _canonical([self.sample["key"] if self.sample else None,
+                               list(grid.shape), rectangle, recipe.get("output_orientation"),
+                               stride, document, recipe.get("experimental_film_controls")])
+
+        key = cms_key(reference, step)
+        slot, cached = "cms", self.cms
+        stride = 1
         if interactive_edge is not None:
             factor = (max(reference.shape[:2]) + interactive_edge - 1) // interactive_edge
             if factor > 1:
-                # Reuse the authenticated, already-oriented fit grid. Taking
-                # every nth point preserves its phase without reopening TIFF.
                 reference = _readonly(reference[::factor, ::factor])
                 step *= factor
-                slot = "coarse_cms"
-        document = recipe["nikon_research_controls"]
-        key = _canonical([self.sample["key"] if self.sample else None,
-                          list(reference.shape), rectangle,
-                          recipe.get("output_orientation"), step, document,
-                          recipe.get("experimental_film_controls")])
-        cached = getattr(self, slot)
+                # CMS is pointwise. An exact, already-oriented fit can supply
+                # the same phase for a later drag without another CMS pass.
+                if cached is not None and cached["key"] == key:
+                    stride = factor
+                else:
+                    key = cms_key(reference, step)
+                    slot, cached = "coarse_cms", self.coarse_cms
         cms_cache_hit = cached is not None and cached["key"] == key
         if cms_cache_hit:
             converted, cms_receipt = cached["pixels"], cached["receipt"]
+            if stride > 1:
+                converted = _readonly(converted[::stride, ::stride])
         else:
             source_key = hashlib.sha256(_canonical({
                 "parent_manifest_sha256": self.parent_digest,

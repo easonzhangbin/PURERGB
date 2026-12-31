@@ -15,6 +15,7 @@ from negpy.features.exposure import normalization as norm
 from negpy.features.exposure.models import EXPOSURE_CONSTANTS
 from negpy.features.process.models import ProcessMode, per_channel_point_offsets
 
+from .native_meter_grid import analysis_axes, mask_cells
 from .bw_metering import checked_bw_metering
 from .density_matrix import DensityWindow
 from .engines import Analysis
@@ -133,12 +134,11 @@ def _weighted_bounds(samples, weights, cell_area, process):
     spans = cf - cc
     total = sum(spans)
     if np.all(spans * total > 0):
-        shift = (sum(cc) - 3 * sorted(cc)[1]) / total
-        floors = cf + (sum(lf - cf) / total + shift) * spans
-        ceils = cc + (sum(lc - cc) / total + shift) * spans
+        floors = cf + (sum(lf - cf) / total) * spans
+        ceils = cc + (sum(lc - cc) / total) * spans
     else:
-        floors = np.mean(lf) + (cf - np.median(cf))
-        ceils = np.mean(lc) + (cc - np.median(cc))
+        floors = np.mean(lf) + (cf - np.mean(cf))
+        ceils = np.mean(lc) + (cc - np.mean(cc))
     return norm.LogNegativeBounds(tuple(floors), tuple(ceils)), selected is not None
 
 
@@ -146,13 +146,10 @@ def _masked_window(source, config, roi, support, min_fraction):
     x0, y0, x1, y1 = roi
     image = source[y0:y1, x0:x1]
     height, width = support.shape
-    block = math.ceil(max(height, width) / EXPOSURE_CONSTANTS["analysis_grid"])
-    if min(width, height) < block:
-        block = 1
-    rows, cols = height // block, width // block
-    h, w = rows * block, cols * block
+    _, block, ys, xs = analysis_axes(height, width)
+    h, w = len(ys), len(xs)
     area = block**2
-    cells = support[:h, :w].reshape(rows, block, cols, block)
+    cells = mask_cells(support, block)
     counts = cells.sum(axis=3, dtype=np.uint16).sum(axis=1, dtype=np.uint32)
     full = counts == area
     mixed = (counts > 0) & ~full
@@ -170,11 +167,10 @@ def _masked_window(source, config, roi, support, min_fraction):
     # neither vote nor cause this measurement to fail. Certified sources are
     # already verified finite across every pixel.
     if certificate is None:
+        mask = cells.reshape(h, w)
         for start in range(0, h, 256):
-            stop = min(start + 256, h)
-            if (
-                (~np.isfinite(image[start:stop, :w]).all(axis=2)) & support[start:stop, :w]
-            ).any():
+            pixels = image[np.ix_(ys[start:start + 256], xs)]
+            if ((~np.isfinite(pixels).all(axis=2)) & mask[start:start + 256]).any():
                 raise ValueError("智能分区保留的采样含无效数值，请核对来源或排除区。")
     grid = (
         certificate.prefilter_grid(roi)
@@ -187,8 +183,9 @@ def _masked_window(source, config, roi, support, min_fraction):
     if edge_count:
         # Extract boundary pixels only from mixed cells without materializing a
         # full-resolution boolean mask or scanning discarded interior blocks.
+        ys, xs = ys.reshape(-1, block), xs.reshape(-1, block)
         edge_parts = [
-            image[mr * block : (mr + 1) * block, mc * block : (mc + 1) * block][cells[mr, :, mc, :]]
+            image[np.ix_(ys[mr], xs[mc])][cells[mr, :, mc, :]]
             for mr, mc in np.argwhere(mixed)
         ]
         edge_raw = np.concatenate(edge_parts, axis=0)

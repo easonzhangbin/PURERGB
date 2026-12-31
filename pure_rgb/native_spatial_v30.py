@@ -138,7 +138,11 @@ def _local(config):
         _require(mask.shape in tuple(MaskShape), "Unknown local mask shape")
         _require(
             mask.key == MaskKey.OFF and mask.grade == mask.flash == 0,
-            "Spatial replay allows unkeyed exposure-only local masks",
+            "Spatial replay allows unkeyed exposure and filtration masks",
+        )
+        _require(
+            all(type(v) in (int, float) and -1 <= v <= 1 for v in (mask.cyan, mask.magenta, mask.yellow)),
+            "Local CMY filtration must lie in [-1,1]",
         )
         _require(
             mask.key_zone == defaults.key_zone

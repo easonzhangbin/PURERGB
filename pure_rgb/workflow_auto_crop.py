@@ -229,7 +229,7 @@ def apply_auto_crop(window, mode):
                         / source_job["id"] / "manifest.json")
             manifest_hash = sha256(manifest)
             if window.live.process is not None:
-                window.stop_preview()
+                window.cancel_preview()
             request = dict(
                 action="geometry_prepare", manifest=str(manifest),
                 manifest_sha256=manifest_hash,

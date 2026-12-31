@@ -128,7 +128,7 @@ def summarize(batch):
         for col, renderer in enumerate(RENDERER_CHOICES):
             crops = []
             entry = {}
-            for provider in ("percentile-0.5-99.5", "negpy-0.68"):
+            for provider in ("percentile-0.5-99.5", "negpy-0.72"):
                 record = m["results"][provider + "__" + renderer]
                 path = Path(record["path"])
                 if sha256(path) != record["sha256"]:
@@ -216,7 +216,7 @@ def compare_regions(initial, interior):
             "region_change": {},
         }
         for renderer in ("cool-density-linear", "flex-research-codes"):
-            for provider in ("percentile-0.5-99.5", "negpy-0.68"):
+            for provider in ("percentile-0.5-99.5", "negpy-0.72"):
                 variant = provider + "__" + renderer
                 a, ia = checked(old["results"][variant])
                 b, ib = checked(new["results"][variant])

@@ -13,6 +13,7 @@ import json
 
 import numpy as np
 
+from .native_meter_grid import analysis_axes, mask_cells, clip_fractions
 from .density_matrix import check_density_domain
 from .metering_masks import validate_metering_mask
 from .metering_regions import metering_process, select_metering_roi
@@ -24,7 +25,7 @@ from .metering_snapshot import (
 
 from negpy.domain.types import LUMA_B, LUMA_G, LUMA_R
 from negpy.features.exposure import normalization as norm
-from negpy.features.exposure.models import EXPOSURE_CONSTANTS, RenderIntent
+from negpy.features.exposure.models import RenderIntent
 from negpy.features.geometry.models import GeometryConfig
 from negpy.features.process.models import ProcessConfig, ProcessMode
 from negpy.features.retouch.models import RetouchConfig
@@ -271,17 +272,9 @@ def analyze_native_masked_meters(source, config, density_bundle_json, current_id
         for bx0, by0, bx1, by1 in restored.receipt["effective_excluded_rois"]:
             support[by0 - y0 : by1 - y0, bx0 - x0 : bx1 - x0] = False
         available = int(np.count_nonzero(support))
-        requested_b = int(
-            np.ceil(max(rh, rw) / int(EXPOSURE_CONSTANTS["analysis_grid"]))
-        )
-        b = (
-            requested_b
-            if requested_b > 1 and rh >= requested_b and rw >= requested_b
-            else 1
-        )
-        gh, gw = rh // b, rw // b
-        hb, wb = gh * b, gw * b
-        valid = support[:hb, :wb].reshape(gh, b, gw, b).all(axis=(1, 3))
+        requested_b, b, ys, xs = analysis_axes(rh, rw)
+        valid = mask_cells(support, b).all(axis=(1, 3))
+        gh, gw = valid.shape
         retained_cells = int(np.count_nonzero(valid))
         retained = retained_cells * b * b
         if (
@@ -342,25 +335,8 @@ def analyze_native_masked_meters(source, config, density_bundle_json, current_id
         }
         if full_support:
             clip = norm.measure_clip_fractions(sensor_source, (y0, y1, x0, x1), 0.0)
-        elif certificate is not None:
-            # Exact integer reduction over the identical retained complete
-            # cells, without packing a full-camera float RGB copy for a count.
-            counts = np.zeros(3, dtype=np.int64)
-            row_group = max(1, 512 // b)
-            for first in range(0, gh, row_group):
-                last = min(gh, first + row_group)
-                selected = np.repeat(np.repeat(valid[first:last], b, axis=0), b, axis=1)
-                pixels = sensor_source[y0 + first*b:y0 + last*b, x0:x0+wb]
-                for channel in range(3):
-                    clipped = pixels[..., channel] >= EXPOSURE_CONSTANTS["scan_clip_level"]
-                    counts[channel] += np.count_nonzero(clipped & selected)
-            clip = counts.astype(np.float64) / retained
         else:
-            pixels = np.asarray(sensor_source[y0 : y0 + hb, x0 : x0 + wb], dtype=np.float32)
-            pixel_support = np.repeat(np.repeat(valid, b, axis=0), b, axis=1)
-            clip = np.mean(
-                pixels[pixel_support] >= EXPOSURE_CONSTANTS["scan_clip_level"], axis=0
-            )
+            clip = clip_fractions(sensor_source[y0:y1, x0:x1], valid, b, ys, xs)
         metrics["scan_clip_fractions"] = tuple(float(value) for value in clip)
         payload = native_masked_metrics_payload(metrics)
         receipt = {
@@ -384,8 +360,8 @@ def analyze_native_masked_meters(source, config, density_bundle_json, current_id
             "grid_shape": [gh, gw],
             "grid_block_size": b,
             "requested_grid_block_size": requested_b,
-            "grid_origin_source_xy": [x0, y0],
-            "grid_tail_pixel_area": rh * rw - hb * wb,
+            "grid_origin_source_xy": [x0 + int(xs[0]), y0 + int(ys[0])],
+            "grid_tail_pixel_area": rh * rw - len(ys) * len(xs),
             "total_pixel_area": rh * rw,
             "available_pixel_area": available,
             "supported_pixel_area": retained,
@@ -408,7 +384,7 @@ def analyze_native_masked_meters(source, config, density_bundle_json, current_id
             "partial_mask_original_NegPy_equivalent": False,
             "full_support_auxiliary_oracle_requires_same_frozen_bounds": True,
             "scalar_packet_semantics": "Partial branch only: Nx1 preserves selected triplet population; width1 prevents secondary block-median and texture gate, after actual spatial gate",
-            "auxiliary_log_policy": "Original float32 log10(clamp(signal,1e-6,1)); original ROI block median and tail truncation",
+            "auxiliary_log_policy": "Original float32 log10(clamp(signal,1e-6,1)); original ROI block median and symmetric trim",
             "full_image_log_policy": "Renderer must separately use original log_density_open; >1 preserved",
             "scan_clip_population": "Original complete ROI including grid tail"
             if full_support

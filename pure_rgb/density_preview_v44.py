@@ -296,6 +296,8 @@ class DensityPreviewCache:
                        and recipe.get("raw_import") in ("standard-crop-v1", "standard-mono-v1") else {}),
                     **({"decode_cache": open_cache} if open_cache is not None else {}),
                     **({"frozen_roles": automatic_roles} if verified_order else {}),
+                    **({"authenticated_inputs": self.owner.authenticated_inputs}
+                       if verified_order and getattr(self.owner, "authenticated_inputs", None) else {}),
                 )
                 if [item["path"] for item in automatic] != recipe["raw"]:
                     config = replace(config, rgbscan=replace(config.rgbscan,
@@ -379,10 +381,9 @@ class DensityPreviewCache:
             if (isinstance(getattr(self.owner, "path", None), Path)
                     and not self.owner.manifest.get("native_capture_proxy_sha256")
                     and self.owner.manifest.get("raw_import_receipt")):
-                from .native_capture_proxy import write_capture_proxy
+                from .native_capture_proxy import upgrade_capture
 
-                self.capture_digest = write_capture_proxy(self.owner.path.parent, self.owner.manifest,
-                                                          session.source, session.processor)
+                self.capture_digest = upgrade_capture(self.owner, session.source, session.processor)
             if self.cold_capture is not None:
                 self.cold_capture = self.native_meter_proxy = None
         self.certificate.validate()
@@ -744,14 +745,45 @@ class DensityPreviewCache:
         self.owner.reference_label = "已保存版本"
         return self.references[key]["pixels"] if share else reference.copy()
 
+    def _legacy_sample(self, entry, config, mode, document, phase, step):
+        """Fit on the same ROI-origin grid as export, independent of crop and zoom."""
+        from .endpoint_study import FIT_REFERENCE_STRIDE
+        from .flex_legacy_screen import fit_legacy_curve, render_legacy_grid
+        from .native import native_export_settings
+
+        analysis = entry["window"].analysis
+        x0, y0, x1, y1 = analysis.roi
+        if (math.ceil((x1 - x0) / FIT_REFERENCE_STRIDE)
+                * math.ceil((y1 - y0) / FIT_REFERENCE_STRIDE) > 4_194_304):
+            return None
+        export = native_export_settings(config)
+        # The entry already binds the immutable source and full measurement.
+        # Keep only the last paper per mode, never a full reference frame.
+        fits = entry.setdefault("legacy_fits", {})
+        config_key = _key(config.to_dict())
+        if mode not in fits or fits[mode][0] != config_key:
+            with span("preview_legacy_fit", mode=mode, stride=FIT_REFERENCE_STRIDE):
+                result = render_frozen_sample(
+                    entry["runner"], entry["source"], rectangle=analysis.roi,
+                    sample_step=FIT_REFERENCE_STRIDE, certificate=entry["certificate"], render_config=config)
+                if result is None:
+                    return None
+                reference, icc, _ = result
+                fit = fit_legacy_curve(mode, self.session, analysis, export, icc, reference)
+                self.base_sample_render_calls += 1
+                self.native_sample_pixels += int(reference.shape[0] * reference.shape[1])
+                fits[mode] = config_key, fit, icc
+        _, fit, icc = fits[mode]
+        self._progress("sampled_color", 0.86, "正在转换当前预览的色彩…")
+        return render_legacy_grid(mode, self.session, analysis, export, icc, fit, document, phase, step), icc
+
     def try_render(self, request, recipe, mode):
         from .native_headroom import native_local_highlight, native_tonal_evs, native_tonal_receipt, print_exposure_receipt
         from .preview_grid import post_requires_full_grid
         from .professional_controls import native_print_ev
         from .workspace import output_rectangle
         from .viewport_preview_v43 import output_size_for_recipe, checked_viewport, source_rectangle_for_viewport
-        from .flex_draft_preview_v40 import oriented_source_sample_roi
-        from .output_orientation import orient_codes
+        from .output_orientation import orient_codes, oriented_source_sample_roi
 
         if (request.get("full_resolution") or recipe.get("source_mode")
                 or recipe.get("measurement_method") == "smart_zonal"
@@ -759,8 +791,8 @@ class DensityPreviewCache:
                 or post_requires_full_grid(recipe.get("post_controls", {}).get(mode))
                 or (mode == "native" and not recipe.get("native_spatial_controls"))
                 or (mode != "native" and not recipe.get("density_metering"))
-                or (mode == "cool-shared-rgb" and not recipe.get("nikon_research_controls"))
-                or (mode == "flex-endpoint" and not recipe.get("flex_research_controls"))):
+                or (mode == "cool-shared-rgb" and recipe.get("cool_headroom_controls"))
+                or (mode == "flex-endpoint" and recipe.get("flex_profile"))):
             return None
         size = output_size_for_recipe(recipe, self.owner.manifest["source_shape"], self.owner.manifest["roi"], mode)
         if size is None:
@@ -825,13 +857,25 @@ class DensityPreviewCache:
             area = upgraded_area(area, entry["highlight_evidence"])
         color_doc = (recipe.get("nikon_research_controls") if mode == "cool-shared-rgb"
                      else recipe.get("flex_research_controls") if mode == "flex-endpoint" else None)
-        sample_key = _key([entry["key"], mode, color_doc,
-                          render_config.to_dict() if mode != "flex-endpoint" else None,
+        legacy = mode in ("cool-shared-rgb", "flex-endpoint") and not color_doc
+        if legacy:
+            color_doc = recipe.get("engine_controls", {}).get(mode)
+        sample_key = _key([entry["key"], mode, legacy, color_doc,
+                          render_config.to_dict() if legacy or mode != "flex-endpoint" else None,
                           phase_roi, step, direction, highlight, point, exact_neighborhood if usm else True, print_ev, area, strength, tonal_evs])
-        cached = self.samples.get(sample_key)
+        # Scrolling across many 1:1 tiles must not evict the fit frame.
+        samples = self.native_transient_samples if viewport else self.samples
+        if interactive and factor > 1:
+            samples = self.engine_proxy_samples
+        cached = samples.get(sample_key)
         icc = None
         if cached is None:
-            if mode == "flex-endpoint":
+            if legacy:
+                result = self._legacy_sample(entry, render_config, mode, color_doc, phase_roi, step)
+                if result is None:
+                    return None
+                pixels, icc = result
+            elif mode == "flex-endpoint":
                 from .flex_research_workflow import render_flex_research_workflow
                 from .positive_float import working_icc_bytes
 
@@ -868,16 +912,19 @@ class DensityPreviewCache:
             pixels = orient_codes(pixels, direction)
             cached = dict(pixels=np.frombuffer(pixels.tobytes(), dtype=np.uint16).reshape(pixels.shape), icc=icc,
                           native_join_receipt=joined if mode == "native" and (highlight or point or usm) else None)
-            self.samples[sample_key] = cached
-            while len(self.samples) > 8:
-                self.samples.popitem(last=False)
+            samples[sample_key] = cached
+            while len(samples) > (8 if samples is self.samples else 6):
+                samples.popitem(last=False)
+        else:
+            samples.move_to_end(sample_key)
         pixels, icc = cached["pixels"], cached["icc"]
-        current = self.owner._finish(pixels, recipe, mode)
+        current = self.owner._finish(pixels, recipe, mode, fit=True)
         if interactive:
             self.owner.reference_label = ""
             reference = current
         else:
-            reference = self._reference(recipe, mode, phase_roi, step, direction, pixels, icc, bounded=viewport is not None)
+            fallback = current if legacy and getattr(self.owner, "_defer_reference", False) else pixels
+            reference = self._reference(recipe, mode, phase_roi, step, direction, fallback, icc, bounded=viewport is not None)
         self.certificate.validate()
         if entry["domain"] is not None:
             entry["domain"].validate()
@@ -976,8 +1023,13 @@ class DensityPreviewCache:
         companion = self.original_companion[1] if self.original_companion else {}
         companion_bytes = (companion["retained_grid"][1].nbytes if "retained_grid" in companion
                            else companion["encoded"].nbytes if companion else 0)
+        # Count bases of previous photos too, without double-counting the
+        # current source's identical immutable display samples.
+        history = getattr(self.owner, "native_screens", None)
+        previous = sum(entry.grid.nbytes for entry in history.bases.values()
+                       if entry.key not in self.original_base_samples) if history else 0
         return dict(retained_source_bytes=int(self.session.source.nbytes) if self.certificate else 0,
-                    derived_bytes=sum(item["pixels"].nbytes for item in samples
+                    derived_bytes=previous + sum(item["pixels"].nbytes for item in samples
                                       if "pixels" in item)
                         + sum(item["encoded"].nbytes for item in samples
                               if "encoded" in item)

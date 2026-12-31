@@ -22,7 +22,7 @@ from .motion_sliders import ScrubberControl
 class NativeFilmSelector(QWidget):
     changed = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, choice=None):
         super().__init__(parent)
         self.loading = True
         self.profiles, errors = film_catalog()
@@ -34,8 +34,10 @@ class NativeFilmSelector(QWidget):
         self.document = None
         column = QVBoxLayout(self)
         column.setContentsMargins(2, 2, 2, 2)
-        column.addWidget(QLabel("C-41 胶片配置 · 负片密度域"))
-        self.choice = WorkflowComboBox()
+        self.choice = choice if choice is not None else WorkflowComboBox()
+        if choice is None:
+            column.addWidget(QLabel("C-41 胶片配置 · 负片密度域"))
+            column.addWidget(self.choice)
         self.choice.setAccessibleName("C-41 胶片配置")
         self.choice.setMinimumContentsLength(16)
         self.choice.setSizeAdjustPolicy(
@@ -43,11 +45,10 @@ class NativeFilmSelector(QWidget):
         )
         for profile in self.profiles:
             self.choice.addItem(self.title(profile))
-        column.addWidget(self.choice)
         row = QHBoxLayout()
-        choose = QPushButton("导入 TOML…")
+        choose = QPushButton("导入胶片 TOML…" if choice is not None else "导入 TOML…")
         choose.clicked.connect(self.choose)
-        reset = QPushButton("旁路／复位")
+        reset = QPushButton("胶片旁路／复位" if choice is not None else "旁路／复位")
         reset.clicked.connect(self.reset)
         row.addWidget(choose)
         row.addWidget(reset)
@@ -55,7 +56,10 @@ class NativeFilmSelector(QWidget):
         self.strength = ScrubberControl("串扰校准强度", 0, 1, 0.01, 0)
         self.strength.label.setToolTip("串扰校准强度；0 为旁路")
         self.strength.slider.setToolTip("0 为旁路；更改强度后重新测量校准密度")
-        column.addWidget(self.strength)
+        if choice is None:
+            column.addWidget(self.strength)
+        else:
+            column.insertWidget(0, self.strength)
         self.details = DisclosureButton("3×3 密度矩阵")
         self.details.setAccessibleName("展开／收起 3×3 密度矩阵")
         column.addWidget(self.details)

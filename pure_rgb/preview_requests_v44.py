@@ -30,6 +30,7 @@ class IncomingRequests:
     def __init__(self, stream):
         self.stream = stream
         self.pending = queue.Queue()
+        self.on_idle = None
         self.latest_token = self.active_token = None
         self.lock = threading.Lock()
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -54,7 +55,20 @@ class IncomingRequests:
 
     def __iter__(self):
         while True:
-            line = self.pending.get()
+            # Work arriving during the quiet period bypasses the optional
+            # GPU probe, including the precise frame following a draft.
+            check, self.on_idle = self.on_idle, None
+            if check is None:
+                line = self.pending.get()
+            else:
+                try:
+                    # Cold Metal validation can occupy this same worker for
+                    # several seconds. A short pause to inspect a paper or
+                    # move to its neighbour is still interactive.
+                    line = self.pending.get(timeout=3.0)
+                except queue.Empty:
+                    check()
+                    continue
             if line is None:
                 return
             yield line

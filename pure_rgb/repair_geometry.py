@@ -188,6 +188,27 @@ def sample_repair_mask(mask, source_frame, target_frame, *, output_size=None,
     height = (grid["height"] + sample_step - 1) // sample_step
     width = (grid["width"] + sample_step - 1) // sample_step
     result = np.zeros((height, width), dtype=np.uint8)
+    if exact and not source["geometry"]["fine_rotation"] and not target["geometry"]["fine_rotation"]:
+        # For unstraightened crops/flips/quarter turns the reviewed rectangle
+        # is exactly the mask extent. Each source axis depends on one output
+        # axis, so avoid building a pair of dense coordinate maps.
+        if lookup[0, 1]:
+            mask = mask.T
+            lookup = lookup[[1, 0]]
+        xs = lookup[0, 0] * (grid["x"] + np.arange(width) * sample_step) + lookup[0, 2]
+        ys = lookup[1, 1] * (grid["y"] + np.arange(height) * sample_step) + lookup[1, 2]
+        cols = np.flatnonzero((xs >= 0) & (xs < mask.shape[1]))
+        rows = np.flatnonzero((ys >= 0) & (ys < mask.shape[0]))
+        if rows.size and cols.size:
+            # Each valid interval is contiguous, but may begin away from zero
+            # if the new crop extends outside the reviewed one.
+            result[rows[0]:rows[-1]+1, cols[0]:cols[-1]+1] = mask[
+                ys[rows[0]]:None:int(lookup[1, 1]) * sample_step,
+                xs[cols[0]]:None:int(lookup[0, 0]) * sample_step,
+            ][:rows.size, :cols.size]
+        grid["geometry_mapping"] = "exact-orthogonal"
+        return result, grid
+
     # Bound both coordinate maps and float source tiles, even for 96MP masks.
     tile = max(1, 512 // sample_step)
     old_height, old_width = mask.shape

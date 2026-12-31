@@ -175,7 +175,7 @@ def negpy_window(image, config, roi, *, allow_unmix=False):
         None,
     )
     result = DensityWindow(
-        "negpy-0.68",
+        "negpy-0.72",
         a,
         dense,
         thin,

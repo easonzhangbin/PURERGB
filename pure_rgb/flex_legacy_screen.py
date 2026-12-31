@@ -1,4 +1,4 @@
-"""Exact reduced-grid preview of the legacy Flex endpoint renderer."""
+"""Exact reduced-grid preview of legacy Flex and Cool renderers."""
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -7,12 +7,10 @@ import json
 import numpy as np
 import tifffile
 
-from .cli import inspect_tiff
 from .diagnostics import span
 from .editing_render import experimental_positive
 from .endpoint_study import FIT_REFERENCE_STRIDE, fit_endpoint_curve
-from .engines import Analysis, check_reference_sources, flexcolor_research
-from .native import encode_experiment
+from .engines import Analysis, check_reference_sources, density_auto, flexcolor_research
 from .tone_study import GAMMA
 
 
@@ -142,19 +140,59 @@ def _grid(source, rectangle, step):
     return source[y0:y1:step, x0:x1:step]
 
 
-def _baseline_codes(processor, source, analysis, export, icc):
+def _baseline_codes(mode, processor, source, analysis, export, icc):
+    from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
+    from negpy.kernel.image.logic import working_oetf_encode
+    from .native_original_preview import _encode_sample
+
     # Preserve the original working-encoded float-to-RGB16 boundary before
     # fitting or editing. Only the selected pixels enter the Flex conversion.
-    samples, _ = flexcolor_research(np.maximum(source, 0), analysis)
-    payload = encode_experiment(processor, samples, export, transfer="working-encoded")
-    pixels, actual_icc = inspect_tiff(payload)
+    if mode == MODE:
+        samples, _ = flexcolor_research(np.maximum(source, 0), analysis)
+    elif mode == "cool-shared-rgb":
+        samples = density_auto(np.maximum(source, 0), analysis)
+        samples = working_oetf_encode(samples)
+    else:
+        raise ValueError("Unknown legacy screen renderer")
+    pixels, actual_icc = _encode_sample(processor, samples, export, WORKING_COLOR_SPACE)
     if pixels.shape != source.shape or actual_icc != icc:
-        raise ValueError("Flex 预览工作 ICC 或采样网格不一致")
+        raise ValueError("预览工作 ICC 或采样网格不一致")
     return pixels
 
 
 def _linear(pixels):
     return (pixels.astype(float) / 65535) ** GAMMA
+
+
+def fit_legacy_curve(mode, session, analysis, export, icc, reference):
+    from .rgb_curve_study import fit_shared_curve
+
+    check_reference_sources()
+    raw = _grid(session.source, analysis.roi, FIT_REFERENCE_STRIDE)
+    codes = _baseline_codes(mode, session.processor, raw, analysis, export, icc)
+    fitter = fit_endpoint_curve if mode == MODE else fit_shared_curve
+    return fitter(_linear(codes), _linear(reference), stride=1)
+
+
+def render_legacy_grid(mode, session, analysis, export, icc, fit, document, phase, step):
+    sample = _grid(session.source, phase, step)
+    codes = _baseline_codes(mode, session.processor, sample, analysis, export, icc)
+    # The frozen Flex endpoint curve is scalar. Evaluate its exact RGB16
+    # domain once for a large grid. Resource sliders and Cool mix stages
+    # must still see the original samples.
+    if (mode == MODE and codes.size > 3 * 65536
+            and set((document or {}).get("values", {})) <= {"curve_contrast", "curve_offset"}):
+        ramp = np.arange(65536, dtype=np.uint16).reshape(256, 256, 1)
+        table, _ = experimental_positive(
+            mode, _linear(np.broadcast_to(ramp, (256, 256, 3))), fit, document,
+            sample, analysis, session.processor, export, expected_icc=icc,
+        )
+        return table[:, :, 0].flatten()[codes]
+    pixels, _ = experimental_positive(
+        mode, _linear(codes), fit, document, sample, analysis,
+        session.processor, export, expected_icc=icc,
+    )
+    return pixels
 
 
 def flex_legacy_sample(owner, recipe, session, cached, phase, step):
@@ -180,20 +218,12 @@ def flex_legacy_sample(owner, recipe, session, cached, phase, step):
     )
     export, icc = cached["export"], cached["icc"]
     if "fit" not in state:
-        check_reference_sources()
         with span("flex_preview_endpoint_fit", stride=FIT_REFERENCE_STRIDE):
-            raw_fit = _grid(session.source, roi, FIT_REFERENCE_STRIDE)
-            fit_codes = _baseline_codes(session.processor, raw_fit, analysis, export, icc)
-            state["fit"] = fit_endpoint_curve(_linear(fit_codes), _linear(cached["pixels"]), stride=1)
+            state["fit"] = fit_legacy_curve(MODE, session, analysis, export, icc, cached["pixels"])
         checkpoint()
 
     with span("flex_preview_screen_render", step=step):
-        sample = _grid(session.source, phase, step)
-        codes = _baseline_codes(session.processor, sample, analysis, export, icc)
-        pixels, _ = experimental_positive(
-            MODE, _linear(codes), state["fit"], document, sample, analysis,
-            session.processor, export, expected_icc=icc,
-        )
+        pixels = render_legacy_grid(MODE, session, analysis, export, icc, state["fit"], document, phase, step)
     checkpoint()
     pixels.setflags(write=False)
     state.update(key=deepcopy(key), pixels=pixels)

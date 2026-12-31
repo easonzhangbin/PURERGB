@@ -18,6 +18,8 @@ class ColdCaptureFeedback:
         self.pool = QThreadPool(window)
         self.pool.setMaxThreadCount(1)
         self.key = self.owner = self.active = self.pending = None
+        # Only the worker attests these identities. Keep no extra image buffers.
+        self._bindings = {}
         self.generation = 0
         self.priming = False
         self.wanted_base = self.prepared_base = self.warming = None
@@ -26,6 +28,10 @@ class ColdCaptureFeedback:
         if self.window.closing:
             return
         path, digest = binding["manifest"], binding["digest"]
+        self._bindings.pop(path, None)
+        self._bindings[path] = binding
+        if len(self._bindings) > 8:
+            self._bindings.pop(next(iter(self._bindings)))
         key = (path, digest, binding["capture_sha256"])
         if self.key == key and (self.owner is not None or self.priming):
             return
@@ -65,13 +71,25 @@ class ColdCaptureFeedback:
     def warm_displayed_base(self, binding, context):
         """Prepare only the small upstream RGB16 base of the exact frame now on screen."""
         w = self.window
-        if (w.closing or not binding or not context or context.get("engine") != "native"
+        if (w.closing or not context or context.get("engine") != "native"
                 or w._tone_drag is not None
-                or w.compare.isChecked() or w.shown_context is not context or w.display_target is None
-                or self.key != (binding["manifest"], binding["digest"], binding["capture_sha256"])):
+                or w.shown_context is not context or w.display_target is None):
             return
         recipe = context["recipe"]
         if not uses_native_endpoints(recipe) or smart_support_requested(recipe):
+            return
+        if binding is None:
+            # A retained Fit can return without another packet from the worker.
+            if not self._bindings:
+                return
+            try:
+                binding = self._bindings.get(str(w.project.preview_base().resolve()))
+            except (OSError, RuntimeError, ValueError):
+                return
+            if binding is None:
+                return
+            self.prime(binding)
+        if self.key != (binding["manifest"], binding["digest"], binding["capture_sha256"]):
             return
         # The SDK base precedes orientation and the four finishing control groups.
         # Crop, ROI, RAW exposure in native_controls, and native headroom remain dependencies.
@@ -155,8 +173,9 @@ class ColdCaptureFeedback:
         if self.key is None or self.key[:2] != key:
             return False
         request["capture_sha256"] = self.key[2]
-        if (self.owner is None or w.live.process is not None or w.display_target is None
-                or w.compare.isChecked() or request.get("engine_proxy")
+        if (self.owner is None or w.display_target is None
+                or (w.live.process is not None and w._tone_source_is_resident() and not w.live.active)
+                or request.get("engine_proxy")
                 or not w._can_show_tone_frame() or (request.get("repair_plan") and not request.get("defer_repair"))
                 or not uses_native_endpoints(request["draft_recipe"]) or smart_support_requested(request["draft_recipe"])):
             return False
@@ -175,6 +194,8 @@ class ColdCaptureFeedback:
         context = w.preview_contexts[token]
 
         def render():
+            if w.closing or generation != self.generation or token != w.token:
+                return None
             from .native_original_preview import try_original_density_screen
             from .workflow_display_cache import _interactive_converted_image
 
@@ -204,10 +225,14 @@ class ColdCaptureFeedback:
                 w.live.submit(request)
             else:
                 w._finish_pending_tone_release(token)
-            if pending is not None and pending["token"] == w.token and not self.submit(pending):
-                w.live.submit(pending)
+            if pending is not None and pending["token"] == w.token:
+                if not self.submit(pending):
+                    w.live.submit(pending)
             elif w.tone_preview_timer.isActive():
-                w.dispatch_tone_preview()
+                if result is not None and revision == w.display_revision and generation == self.generation:
+                    w._dispatch_queued_tone_preview(token, context)
+                else:
+                    w.dispatch_tone_preview()
 
         def failed(_, message):
             event("capture_feedback_fallback", reason=message)
@@ -225,3 +250,4 @@ class ColdCaptureFeedback:
         if self.owner is not None:
             self.owner.close()
         self.key = self.owner = self.pending = None
+        self._bindings.clear()

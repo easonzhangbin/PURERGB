@@ -101,7 +101,7 @@ from .workflow_attention import AttentionButton  # noqa: E402
 from .workflow_history_ui import EditHistoryUI, PreviewToolbar  # noqa: E402
 from .workflow_flatfield import FlatfieldUI  # noqa: E402
 from .workflow_combo import WorkflowComboBox as QComboBox  # noqa: E402
-from .motion_menus import SpringComboBox  # noqa: E402
+from .workflow_color_modes import ColorModes, commit_color  # noqa: E402
 from .release import APP_VERSION, is_stable_package, version_description  # noqa: E402
 from .workflow_display import DisplayTracker  # noqa: E402
 from .workflow_performance import (  # noqa: E402
@@ -125,6 +125,14 @@ def _retryable_task(request):
     action = request.get("action")
     return (action in ("render", "probe", "geometry_prepare", "flatfield_import")
             or (action == "export_batch" and request.get("retry_partial_export") is True))
+
+
+def _base_frame_in_flight(live, token):
+    # A warm-up never delivers a frame, so it cannot trigger the usual
+    # post-display retry of a viewport request.
+    return any(packet and packet.get("token") == token
+               and not packet.get("warm_source") and "viewport" not in packet
+               for packet in (live.active, live.pending))
 
 
 def native_fit_preview_edge(performance):
@@ -246,6 +254,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.display_serial = 0
         self.display_revision = 0
         self.base_display_pending = None
+        self._displaying_fit = None
         self.shown_context = None
         self.preview_contexts = {}
         self.preview_reusable = False
@@ -320,7 +329,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(220)
-        self.preview_timer.timeout.connect(self.request_preview)
+        self.preview_timer.timeout.connect(self.request_edited_preview)
         self.tone_preview_timer = QTimer(self)
         self.tone_preview_timer.setSingleShot(True)
         self.tone_preview_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -346,8 +355,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.import_attention_photo = None
         self.import_lens_context = None
         version_label = version_description()
-        self.setWindowTitle("PURE RGB" if version_label == APP_VERSION
-                            else f"PURE RGB · {version_label}")
+        self.setWindowTitle("PURE RGB 正式版" if version_label == APP_VERSION
+                            else f"PURE RGB 正式版 · {version_label}")
         self.setWindowIcon(application_icon())
         self.resize(1400, 920)
         # 侧栏控件（滑杆读数 + 复位按钮）在窄于此宽度时会被截断。
@@ -439,6 +448,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         return False
 
     def preview_progress(self, message):
+        if self.engine_choice.active:
+            return
         if self.preview_activity.active:
             return  # The generation-bound progress handler updates the same widgets.
         if not self.tasks.busy:
@@ -528,6 +539,13 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             old = ENGINES.get((self.shown_context or {}).get("engine"), "上一版本")
             self.show_preview_notice(f"当前显示：{old} · 最新调整正在更新")
 
+    def _invalidate_edited_frame(self):
+        self.token += 1
+        if (self.live.active or {}).get("warm_source") and self.current_photo():
+            self.live.invalidate(self.token, warm_recipe=self.project.recipe())
+        else:
+            self.live.invalidate(self.token)
+
     def invalidate_engine_preview(self):
         self.preview_timer.stop()
         self.tone_preview_timer.stop()
@@ -542,8 +560,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.scope_panel.caption.setText("正在更新当前引擎的 RGB 取样")
         self.display_serial += 1
         self.base_display_pending = None
-        self.token += 1
-        self.live.invalidate(self.token)
+        self._invalidate_edited_frame()
         self.mark_preview_pending()
 
     def schedule_preview(self):
@@ -555,8 +572,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                  and getattr(self, "highlight_full_source", False))):
             self.request_preview()
             return
-        self.token += 1
-        self.live.invalidate(self.token)
+        self._invalidate_edited_frame()
         self.set_preview_updating(False)
         self.mark_preview_pending()
         if (self.step in (2, 3, 4) and self.geometry_role is None and not self.tasks.busy
@@ -572,8 +588,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.preview_timer.start()
 
     def _can_show_tone_frame(self):
+        return self.step in (2, 3) and self._can_show_fit_proxy()
+
+    def _can_show_fit_proxy(self):
         lens = self.canvas.photo_lens
-        return (self.step in (2, 3) and self.geometry_role is None
+        return (self.step in (2, 3, 4) and self.geometry_role is None
                 and self.canvas_stack.currentWidget() is self.canvas
                 and self.display_target is not None and self.canvas.current is not None
                 and not self.canvas.split and not (lens and lens.active))
@@ -581,8 +600,9 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def _is_native_print_slider(self, slider):
         photo = self.current_photo()
         return bool(self.step == 3 and photo and photo["engine"] == "native" and photo["source_mode"] == "rgb"
-                    and not self.compare.isChecked() and slider.parentWidget() in (
+                    and slider.parentWidget() in (
                         self.print_exposure, self.print_kelvin, self.contrast, self.headroom_strength,
+                        self.exposure, self.temperature, self.hue, *self.balance.values(),
                         self.local_headroom, self.highlight_strength, *self.tonal_controls.values(),
                         *self.split_grade_controls.values(),
                     ))
@@ -636,7 +656,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 elif (self._tone_frame_in_flight(self.token)
                       and self._is_final_tone_context(self.preview_contexts.get(self.token))):
                     self._wait_for_released_tone_frame()
-                elif pending_value and self._can_show_tone_frame() and not self.compare.isChecked():
+                elif pending_value and self._can_show_tone_frame():
                     # A coalesced last movement still needs its fast frame.
                     # The refined render follows with the same final recipe.
                     self.request_preview(tone_edit=True, interactive_edge=self._tone_drag_edge(slider),
@@ -677,11 +697,17 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.canvas.repaint_interactive_image()
         self.image_presented.emit()
 
+    def _tone_source_is_resident(self):
+        # A just-selected photo may still see the previous worker cache report.
+        recipe = self.preview_contexts.get(self.token, {}).get("recipe")
+        return (recipe is not None and self.live.cache_report.get("retained_source_bytes", 0) > 0
+                and self.live.cached_source_context == self.live._source_context({"draft_recipe": recipe}))
+
     def _wait_for_released_tone_frame(self):
         token = self._tone_release_token = self.token
         # A fresh worker may still be authenticating the same RAW. Keep its
         # final small frame eligible to paint instead of replacing it mid-read.
-        timeout = 350 if self.live.cache_report.get("retained_source_bytes") else 1800
+        timeout = 350 if self._tone_source_is_resident() else 1800
         QTimer.singleShot(timeout, lambda: self._finish_pending_tone_release(token))
 
     def _finish_pending_tone_release(self, token):
@@ -745,9 +771,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             or (self.base_display_pending and self.base_display_pending[1] == self.token)
         ))
         activity = self.preview_activity
-        grace = 2.0 if self.live.cache_report.get("retained_source_bytes") else 8.0
         if (useful_in_flight and activity.token == self.token
-                and activity.clock() - activity.started < grace):
+                and activity.clock() - activity.started < (2.0 if self._tone_source_is_resident() else 8.0)):
             # Let a same-photo frame reach the canvas before submitting the
             # newest recipe. A stalled frame still reaches normal preemption.
             self.tone_preview_timer.start()
@@ -761,7 +786,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if (auto_sharpen_enabled(recipe) and recipe.get("measurement_method") in ("negpy", "smart_zonal")
                     and (previous.get("native_controls") != recipe.get("native_controls")
                          or native_tonal_evs(previous) != native_tonal_evs(recipe))
-                    and self.canvas.fit_mode and self._can_show_tone_frame() and not self.compare.isChecked()
+                    and self.canvas.fit_mode and self._can_show_tone_frame()
                     and not self.project.repair_context(recipe=recipe)):
                 self.request_preview(tone_edit=True, interactive_edge=448, engine_proxy=True, refine_tone=True)
             else:
@@ -786,7 +811,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return 320
         return 704
 
-    def stop_preview(self):
+    def cancel_preview(self, *, release=False):
+        """Invalidate old frames without discarding authenticated RAW and meters."""
+        if hasattr(self, "engine_choice"):
+            self.engine_choice.cancel()
+            if release:
+                self.engine_choice.cache.clear()
         self.end_tone_drag()
         self._discard_pending_tone_frame()
         ff_preview = getattr(self, "flatfield_preview", None)
@@ -801,6 +831,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.preview_timer.stop()
         self.tone_preview_timer.stop()
         self.tone_settle_timer.stop()
+        self._tone_settle_generation = self._tone_release_token = None
         if self.preview_activity.active:
             self.preview_activity.finish(self.preview_activity.token, state="cancelled", message="已停止预览更新")
         self.set_preview_updating(False)
@@ -810,10 +841,18 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.show_preview_notice(None)
         self.token += 1
         self.live.invalidate(self.token)
+        self.last_activity = time.monotonic()
+        if not release and not self.closing:
+            pressure = system_memory_pressure()
+            if pressure not in ("warning", "critical"):
+                return
         self.live.shutdown()
         self.live.deleteLater()
         if not self.closing:
             self._make_live()
+
+    def stop_preview(self):
+        self.cancel_preview(release=True)
 
     def install_glass(self):
         if self.closing:
@@ -974,6 +1013,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.status_message("已释放预览缓存；当前画面保留。")
 
     def clear_preview_cache(self):
+        self.engine_choice.cache.clear()
         from .workflow_maintenance import cleanup_preview_cache
 
         if self.tasks.busy or self.live.active or self.live.pending:
@@ -1033,6 +1073,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def eventFilter(self, watched, event):
         if not getattr(self, "_event_filters_active", False) or getattr(self, "closing", True):
             return False
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.WindowDeactivate, QEvent.Type.Wheel)
+                and (self.engine_choice.active or self.engine_choice.pending)):
+            self.engine_choice.cancel()
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                # Let the open paper menu dismiss itself on this same Escape.
+                return not self.paper.view().isVisible()
         if (
             watched is self.canvas
             and self._straighten_panel is not None
@@ -1044,7 +1090,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if (
             hasattr(self, "idle_scheduler")
             and isinstance(watched, QWidget)
-            and watched.window() is self
+            and (watched.window() is self or watched.window() is getattr(self, "repair_dialog", None))
             and (
                 event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress, QEvent.Type.Wheel)
                 or (event.type() == QEvent.Type.Resize and watched is self)
@@ -1092,7 +1138,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         feedback = self.capture_feedback
         if warm_current and feedback.key and (feedback.owner is not None or feedback.priming):
             current_manifest = self.project.workspace.root / "runs" / queue[0][0] / "manifest.json"
-            warm_current = Path(feedback.key[0]) != current_manifest
+            warm_current = Path(feedback.key[0]) != current_manifest.resolve()
         self.idle_scheduler.set_queue(queue, first_delay_ms=120 if warm_current else None)
 
     def cancel_prefetch(self, item, generation):
@@ -1104,8 +1150,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if (
             self.closing or self.tasks.busy or self.live.active or self.live.pending
             or getattr(self, "_tone_drag", None) is not None
-            or getattr(self, "_tone_settle_generation", None) is not None
-            or getattr(self, "_tone_release_token", None) is not None
+            or getattr(self, "_tone_settle_generation", None) == self.token
+            or getattr(self, "_tone_release_token", None) == self.token
+            or any(timer is not None and timer.isActive() for timer in (
+                getattr(self, "preview_timer", None), getattr(self, "tone_preview_timer", None),
+            ))
             or getattr(self, "base_display_pending", False)
             or (ff is not None and (ff.active or ff.pending))
             or (ff_timer is not None and ff_timer.isActive())
@@ -1308,10 +1357,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         engine_layout = QVBoxLayout(self.engine_box)
         engine_layout.setContentsMargins(0, 4, 0, 8)
         engine_layout.addWidget(text("转换引擎"))
-        self.engine_choice = SpringComboBox()
-        self.engine_choice.setAccessibleName("转换引擎")
-        for key, name in ENGINES.items():
-            self.engine_choice.addItem(name, key)
+        self.engine_choice = ColorModes(self)
         self.engine_choice.currentIndexChanged.connect(self.engine_changed)
         engine_layout.addWidget(self.engine_choice)
         left.addWidget(self.engine_box)
@@ -1370,7 +1416,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         bar.addWidget(self.canvas_title, 1)
         self.history_toolbar_buttons(bar)
         bar = preview_toolbar.view_row
-        self.fit_button = button("适应", lambda: self.canvas.fit())
+        self.fit_button = button("适应", self.fit_visible_preview)
         self.fit_button.setAccessibleName("适应画面")
         bar.addWidget(self.fit_button)
         self.actual_button = button("100%", lambda: self.canvas.actual())
@@ -1386,9 +1432,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.loupe_button.setIconSize(QSize(20, 20))
         self.loupe_button.setFixedSize(32, 30)
         bar.addWidget(self.loupe_button)
-        self.compare = button("A/B", self.toggle_compare)
-        self.compare.setCheckable(True)
-        bar.addWidget(self.compare)
         self.orientation_buttons = {}
         icon_directory = Path(__file__).resolve().parents[1] / "assets/ui"
         for action, icon_name, title in (
@@ -1426,6 +1469,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.canvas.detail_requested.connect(self.request_detail_preview)
         self.canvas.detail_reused.connect(self.present_cached_detail)
         self.canvas.full_resolution_requested.connect(self.request_actual)
+        self.canvas.returning_to_fit.connect(self._cancel_pending_zoom)
         self.canvas_stack.addWidget(self.canvas)
         self.selection = SelectionView()
         self.selection.stroke_changed.connect(self.sync_drawing_hint)
@@ -1661,7 +1705,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if (self.closing or self.geometry_role is not None or not canvas.fit_mode
                 or self.canvas_stack.currentWidget() is not canvas or canvas.current is None
                 or (canvas.photo_lens and canvas.photo_lens.active)
-                or (self.compare.isChecked() and canvas.reference is None)
                 or getattr(self, "shown_display", None) != (self.display_revision, self.proof_space)
                 or not old_recipe or not size):
             return False
@@ -1697,32 +1740,30 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.live.invalidate(token)
         self.set_preview_updating(False)
         self.preview_activity.start(token, "正在更新预览方向…", stage="display", quiet_for=.18)
-        reference_deferred = shown.get("reference_deferred") is True
         turn = _relative_document(previous, direction)["quarter_turns"]
         context = {**shown, **desired, "generation": token,
                    "output_size": list(size[::-1] if turn % 2 else size)}
         context.pop("visible_engine_binding", None)
         directory = self.live.directory
-        if not self.compare.isChecked():
-            image = orient_display_image(canvas.current, previous, direction)
-            canvas.set_interactive_image(image, "输出方向预览")
-            self.image_presented.emit()
-            if (getattr(self, "step", None) == 0
-                    and hasattr(self, "_has_pending_flatfield_preview")
-                    and self._has_pending_flatfield_preview()):
-                self._schedule_flatfield_live_preview()
-            elif (
-                (cur_photo := self.current_photo()) is not None
-                and cur_photo.get("initial_job")
-                and self.project.source_job(cur_photo) is None
-                and hasattr(self, "_schedule_flatfield_hd_preview")
-            ):
-                self._schedule_flatfield_hd_preview()
+        image = orient_display_image(canvas.current, previous, direction)
+        canvas.set_interactive_image(image, "输出方向预览")
+        self.image_presented.emit()
+        if (getattr(self, "step", None) == 0
+                and hasattr(self, "_has_pending_flatfield_preview")
+                and self._has_pending_flatfield_preview()):
+            self._schedule_flatfield_live_preview()
+        elif (
+            (cur_photo := self.current_photo()) is not None
+            and cur_photo.get("initial_job")
+            and self.project.source_job(cur_photo) is None
+            and hasattr(self, "_schedule_flatfield_hd_preview")
+        ):
+            self._schedule_flatfield_hd_preview()
 
         def read():
             try:
                 return write_oriented_display_records(
-                    directory, token, lease, previous, direction, reference_deferred=reference_deferred,
+                    directory, token, lease, previous, direction, reference_deferred=True,
                 )
             finally:
                 lease.release()
@@ -1866,6 +1907,23 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         from .motion_sliders import JellySliderControl
         from .workflow_parameter_reset import add_parameter_reset
 
+        self.film_label = text("C-41 胶片配置 · 负片密度域")
+        layout.addWidget(self.film_label)
+        film_choice = QComboBox()
+        layout.addWidget(film_choice)
+        self.native_film = NativeFilmSelector(choice=film_choice)
+        self.paper = QComboBox()
+        self.paper.setAccessibleName("印相相纸")
+        self.engine_choice.bind_paper(self.paper)
+        self.paper.currentIndexChanged.connect(self.paper_changed)
+        self.paper_label = text("印相相纸")
+        layout.addWidget(self.paper_label)
+        self.paper_reset = add_parameter_reset(layout, self.paper, "neutral", "印相相纸")
+        self.native_film.setObjectName("nativeFilmSelector")
+        self.native_film.changed.connect(self.profile_changed)
+        layout.addWidget(self.native_film)
+        self.film_note = text("", True)
+        layout.addWidget(self.film_note)
         self.print_kelvin = self.spin(
             layout, "印相色温（K）", TEMP_MIN_KELVIN, TEMP_MAX_KELVIN, 50, TEMP_REF_KELVIN,
             self.print_kelvin_changed,
@@ -1883,12 +1941,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             lambda value: self.color_slider_changed(HUE_SPEC, value),
         )
         self.hue.setToolTip("旋转整张正像的色相；0° 为原色")
-        self.native_film = NativeFilmSelector()
-        self.native_film.setObjectName("nativeFilmSelector")
-        self.native_film.changed.connect(self.profile_changed)
-        layout.addWidget(self.native_film)
-        self.film_note = text("", True)
-        layout.addWidget(self.film_note)
         print_ev = PRINT_EXPOSURE_SPEC
         self.print_exposure = self.spin(
             layout, print_ev.title, print_ev.low, print_ev.high, print_ev.step, print_ev.default,
@@ -1952,12 +2004,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             control.setToolTip(help_text)
             control.slider.setAccessibleDescription(help_text)
             self.split_grade_controls[spec.key] = control
-        self.paper = QComboBox()
-        self.paper.setAccessibleName("印相相纸")
-        self.paper.currentIndexChanged.connect(self.tone_changed)
-        self.paper_label = text("印相相纸")
-        layout.addWidget(self.paper_label)
-        self.paper_reset = add_parameter_reset(layout, self.paper, "neutral", "印相相纸")
         self.headroom_strength = self.spin(
             layout, "全图高光保留（%）", 0, 100, 1, 0, self.headroom_strength_changed,
         )
@@ -2343,7 +2389,12 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.stage_buttons[index].setChecked(True)
             number, title = stage_presentation(index)
             self.stage_title.setText(f"{number:02d}  {title}")
-            self.finish_selection()
+            if self.geometry_role == "crop" and not route_changed and not start_crop:
+                # Backward stage navigation can confirm an active crop just
+                # like the Done button, including its already sampled RGB16.
+                self.leave_selection()
+            else:
+                self.finish_selection()
             if stage_only:
                 self.sync_stage_controls(self.current_photo())
             else:
@@ -2520,6 +2571,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.sync_loupe_button()
 
     def sync_controls(self):
+        self.engine_choice.cancel()
         self.tone_control_sync_timer.stop()
         self._tone_sync_pending = False
         self.loading = True
@@ -2574,7 +2626,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.import_button.setVisible(bool(photo and not ready and (photo.get("import_error") or paused)))
             self.import_button.setText("继续批量处理" if paused else "重新处理此照片")
             self.actual_button.setEnabled(ready)
-            self.compare.setEnabled(ready)
             self.lens_correction_button.setEnabled(
                 bool(photo and ((self.import_lens_context
                      and self.import_lens_context[0] == self.import_preview_context()
@@ -2588,6 +2639,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.lcp_clear.setEnabled(optical_supported and not busy and
                                       bool(self.project.recipe().get("lens_profile")))
             self.native_film.setEnabled(ready and not busy)
+            self.native_film.choice.setEnabled(ready and not busy)
             for control in self.orientation_buttons.values():
                 control.setEnabled(ready and not busy)
             for control in (
@@ -2638,17 +2690,18 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             )
             native = engine == "native"
             bw = photo["source_mode"] == "bw"
+            self.film_label.setVisible(native and not bw)
+            self.native_film.choice.setVisible(native and not bw)
             self.native_film.setVisible(native and not bw)
             self.film_note.setVisible(native and not bw)
             self.native_film.set_document(recipe.get("native_film") if native and not bw else None,
                                           default_context=photo["id"])
-            self.native_film.setEnabled(ready and not busy)
             self.film_note.setText(
                 "保留当前选区与避让支持；先在胶片校正密度域重新测量，再完成原生印相。"
                 if recipe.get("native_spatial_controls")
                 else "胶片密度配置独立于印相相纸；数据表配置均标为近似，矩阵随照片配方保存。"
             )
-            self.engine_choice.setCurrentIndex(self.engine_choice.findData(engine))
+            self.engine_choice.sync(photo)
             for stage, panel in self.advanced_panels.items():
                 context = (photo["id"], engine, stage)
                 if context != self.advanced_contexts.get(stage):
@@ -3283,6 +3336,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         self.preview_timer.stop()
         self.tone_preview_timer.stop()
+        self.tone_settle_timer.stop()
+        self._tone_settle_generation = self._tone_release_token = None
+        self._discard_pending_tone_frame()
+        self.display_serial += 1
+        self.base_display_pending = None
         self.import_preview_timer.stop()
         self.import_lens_context = None
         self.preview_reusable = False
@@ -3323,27 +3381,27 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.sync_controls()
         if photo and photo["initial_job"] and not self.restore_retained_fit():
             job = self.project.saved_job()
-            loaded_base = False
+            dirty = self.project.dirty(photo, saved=job)
             if job:
                 sample = self.project.workspace.sample(job)
-                self.load_records(*self.saved_images(sample), reset=True)
-                loaded_base = True
+                saved = (*self.saved_images(sample), photo["engine"])
             else:
-                fallback = self._fallback_saved_images(photo)
-                if fallback is not None:
-                    cur, ref, fb_engine = fallback
-                    fb_context = {
-                        **self.preview_context(),
-                        "engine": fb_engine,
-                        "recipe_sha256": None,
-                    }
-                    self.load_records(cur, ref, reset=True, context=fb_context)
-                    loaded_base = True
+                saved = self._fallback_saved_images(photo)
+            if saved is not None:
+                cur, ref, engine = saved
+                if dirty:
+                    # A saved version may show while this photo's current edits
+                    # render, but must never supply that render's source.
+                    context = dict(photo=identifier, engine=engine, recipe_sha256=None,
+                                   placeholder_for=photo["engine"])
+                    self.load_records(cur, cur, reset=True, context=context)
+                else:
+                    self.load_records(cur, ref, reset=True)
             has_source = self.project.source_job(photo) is not None
             if not has_source:
-                if not loaded_base and hasattr(self, "_schedule_flatfield_hd_preview"):
+                if saved is None and hasattr(self, "_schedule_flatfield_hd_preview"):
                     self._schedule_flatfield_hd_preview()
-            elif self.project.dirty():
+            elif dirty:
                 self.preview_timer.start()
         self.schedule_import_preview()
 
@@ -3462,7 +3520,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         self.canvas.sample_scale = 1
         self.canvas.split = False
-        self.compare.setChecked(False)
         self.canvas.set_images(image, None, "导入预览 · 未校色", reset=True)
 
     def import_preview_failed(self, context, message):
@@ -4022,6 +4079,31 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             recipe = self.project.recipe()
             if recipe.get("highlight_controls") and not headroom_selected(recipe):
                 self.headroom_strength_changed(0)
+
+    def paper_changed(self, *_):
+        photo = self.current_photo()
+        if self.loading or not photo:
+            return
+        if photo["source_mode"] == "bw":
+            self.tone_changed()
+            return
+        paper = self.paper.currentData()
+        if (self.tasks.busy or self.step != 3 or photo["engine"] != "native"
+                or self.remind_pending_drawing() or not self.flush_advanced()):
+            self.sync_controls()
+            return
+        recipe = self.project.recipe()
+        if not paper or paper == recipe["paper"]:
+            return
+        self.end_history_gesture()
+        try:
+            commit_color(self.project, {**recipe, "paper": paper}, "切换印相模式")
+            self.invalidate_engine_preview()
+            self.sync_controls()
+            self.request_engine_preview(print_edit=True)
+        except Exception as error:
+            self.error(error)
+            self.sync_controls()
 
     def tone_changed(self, *args):
         if self.loading or not self.current_photo() or self.tasks.busy:
@@ -4625,7 +4707,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                     photo=photo["id"], role=role, stage=self.step
                 )
                 if self.live.process is not None:
-                    self.stop_preview()
+                    self.cancel_preview()
                 self.tasks.start(
                     dict(
                         action="geometry_prepare",
@@ -4696,8 +4778,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         pending = getattr(self, "crop_locator_pending", None)
         self.crop_locator_pending = None
         if pending and pending.get("token") == self.token:
-            self.token += 1
-            self.live.invalidate(self.token)
+            self._invalidate_edited_frame()
             if self.preview_activity.active and self.preview_activity.token == pending["token"]:
                 self.preview_activity.finish(pending["token"], message="已取消完整画面预览")
             self.set_preview_updating(False)
@@ -4744,7 +4825,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.scope_panel.caption.setText("裁切后的 RGB · 正在取样")
                 self.canvas.set_interactive_image(fast_crop, "裁切 · 快速预览")
             if not submit_crop_fit_preview(self):
-                self.request_preview()
+                self.request_edited_preview()
         elif was_import:
             self.set_stage(0)
             self.schedule_import_preview()
@@ -4777,6 +4858,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.crop_button.setChecked(False)
         if was_crop or was_full_highlight:
             self.crop_locator_pending = None
+            waiting = self.__dict__.pop("_crop_waiting_for_base", None)
             if was_crop:
                 from .workflow_crop_preview import restore_crop_scopes
 
@@ -4784,6 +4866,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             photo = self.current_photo()
             shown, desired = self.shown_context or {}, self.preview_context() or {}
             if (not self.closing and photo and photo.get("initial_job")
+                    and not (waiting == self.token and self.preview_activity.active
+                             and self._preview_recipe_matches(self.preview_contexts[waiting]))
                     and any(shown.get(key) != desired.get(key)
                             for key in ("photo", "engine", "recipe_sha256", "repair_plan_sha256"))):
                 self.preview_timer.start()
@@ -4992,10 +5076,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if submit_crop_fit_preview(self):
                 return
             self.canvas.fit()
-            self.preview_timer.stop()
-            self.token += 1
-            self.live.invalidate(self.token)
-            self.mark_preview_pending()
             self.schedule_preview()
         except Exception as error:
             self.error(error)
@@ -5029,7 +5109,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             from .repair_render_anchor import borrow_offer
             self._dust_anchor_lease, anchor_offer = borrow_offer(self.live, self.project.workspace.root)
         try:
-            self.stop_preview()
+            self.cancel_preview()
             job = self.project.enqueue()
             self.project.workspace.set_state(job["id"], "running")
             request = dict(
@@ -5323,12 +5403,33 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
             try:
                 retry = retry_export_request(request)
-                self.stop_preview()
+                self.cancel_preview()
                 self.tasks.start(retry)
                 self.last_error = None
                 self.sync_controls()
             except Exception as error:
                 self.error(error)
+
+    def fit_visible_preview(self):
+        if self.canvas_stack.currentWidget() is self.selection:
+            self.selection._fit_mode = True
+            self.selection.fitInView(self.selection.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            return
+        self._cancel_pending_zoom()
+        self.canvas.fit()
+
+    def _cancel_pending_zoom(self):
+        # fit() clears the viewport's request id. A late tile cannot complete
+        # the corresponding progress indicator, so retire only that request.
+        full = self.pending_actual and self._shown_frame_matches() and any(
+            job and job.get("token") == self.token and job.get("full_resolution")
+            for job in (self.live.active, self.live.pending)
+        )
+        self.pending_actual = False
+        if ((full or self.token in self.detail_contexts)
+                and self.preview_activity.active and self.preview_activity.token == self.token):
+            self.preview_activity.finish(self.token, state="cancelled", message="已返回适应画面")
+            self._invalidate_edited_frame()
 
     def request_actual(self):
         self.pending_actual = True
@@ -5349,8 +5450,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def present_cached_detail(self):
         if self.detail_contexts.get(self.token):
             self.preview_activity.finish(self.token, message="高清预览已更新")
-            self.token += 1
-            self.live.invalidate(self.token)
+            self._invalidate_edited_frame()
         self.set_preview_updating(False)
         self.status_message("当前可见区域的清晰预览已更新")
 
@@ -5362,10 +5462,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             self.canvas.detail_failed(request_id)
             return
         current, shown = self.preview_context(), self.shown_context
-        base_in_flight = any(
-            request and not request.get("viewport") and request.get("token") == self.token
-            for request in (self.live.active, self.live.pending)
-        )
+        base_in_flight = _base_frame_in_flight(self.live, self.token)
         display_pending = getattr(self, "base_display_pending", None)
         if (self.closing or self.tasks.busy or not current or not shown
                 or base_in_flight
@@ -5389,8 +5486,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                        "display_revision": self.display_revision,
                        "center_only": view.get("center_only", False)}
             if (not refine and current["engine"] == "native" and recipe.get("measurement_method") == "negpy"
-                    and viewport["sample_step"] > 1 and (x1 - x0) * (y1 - y0) > 16 * 1024**2
-                    and not self.compare.isChecked()):
+                    and viewport["sample_step"] > 1 and (x1 - x0) * (y1 - y0) > 16 * 1024**2):
                 context["proxy_view"] = view
             self.detail_contexts[self.token] = context
             self.detail_contexts = {key: value for key, value in self.detail_contexts.items()
@@ -5403,7 +5499,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 full_resolution=False, viewport=viewport, detail_id=request_id,
                 **({"viewport_proxy": True} if "proxy_view" in context else {}),
                 repair_plan=self.project.repair_context(recipe=recipe),
-                **({"defer_reference": True} if not self.compare.isChecked() else {}),
+                defer_reference=True,
             ))
             self.begin_preview_activity(self.token, "正在加载当前区域的清晰预览…", stage="detail")
             self.status_message("正在加载当前区域的清晰预览…")
@@ -5473,18 +5569,17 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
         def read():
             try:
-                first, second = event["records"]
-                image = self.display_cache.get_image(first, target, proof=proof)
-                other = None
-                if not event.get("reference_deferred"):
-                    other = (image if first["sha256"] == second["sha256"] else
-                             self.display_cache.get_image(second, target, proof=proof))
-                return image, other
+                if self.closing or token != self.token or context["display_revision"] != self.display_revision:
+                    return None
+                image = self.display_cache.get_image(event["records"][0], target, proof=proof)
+                if self.closing or token != self.token or context["display_revision"] != self.display_revision:
+                    return None
+                return image, None
             finally:
                 self.live.discard(event)
 
         def presented(result_token, images):
-            if not self._detail_context_matches(context, result_token):
+            if images is None or not self._detail_context_matches(context, result_token):
                 return
             x, y = viewport["x"], viewport["y"]
             provisional = bool(context.get("proxy_view") and (event.get("preview_quality") or {}).get("viewport_proxy"))
@@ -5520,14 +5615,21 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             lambda message: failed(token, message),
         )
 
-    def request_engine_preview(self):
+    def request_engine_preview(self, *, print_edit=False):
         from .workflow_engine_preview import restore_visible_engine_preview
 
         if self.project.source_job() is None:
             if not self.tasks.busy and self.current_photo() and self.current_photo().get("initial_job"):
                 self.save_version()
             return
-        if self.step == 3 and restore_visible_engine_preview(self):
+        # A rapid return to Native metering can keep the verified visible
+        # positive. A zonal review still requires its highlight evidence.
+        visible = self.shown_context or {}
+        can_restore = self.step == 3 or (self.step == 2 and (
+            visible.get("review_zonal_highlights")
+            or (visible.get("recipe") or {}).get("measurement_method") not in ("zonal", "smart_zonal")
+        ))
+        if can_restore and restore_visible_engine_preview(self):
             return
         if self.step in (2, 3) and self.restore_retained_fit(preserve_view=True):
             return
@@ -5536,12 +5638,15 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             sample = self.project.workspace.sample(job)
             self.load_records(*self.saved_images(sample))
         elif not self.tasks.busy:
-            if (self.step == 3 and self.canvas.fit_mode and not self.compare.isChecked()
+            if (self.step == 3 and self.canvas.fit_mode
                     and self._can_show_tone_frame()):
-                refine_tone = (
+                refine_tone = print_edit or (
                     self.project.photo()["engine"] == "native"
                     and auto_sharpen_enabled(self.project.recipe())
                 )
+                if self.engine_choice.reuse_trial():
+                    self.request_preview(tone_edit=refine_tone)
+                    return
                 self.request_preview(
                     tone_edit=True,
                     interactive_edge=704,
@@ -5551,8 +5656,14 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             else:
                 self.request_preview()
 
+    def request_edited_preview(self):
+        if (self.shown_context or {}).get("repair_plan_sha256"):
+            self.request_preview(edited=True)
+        else:
+            self.request_preview()
+
     def request_preview(self, full=False, *, tone_edit=False, interactive_edge=None, settled_drag=False,
-                        engine_proxy=False, released_proxy=False, refine_tone=False):
+                        engine_proxy=False, released_proxy=False, refine_tone=False, edited=False):
         self.preview_timer.stop()
         self.tone_preview_timer.stop()
         self.tone_settle_timer.stop()
@@ -5582,13 +5693,26 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             repair = self.project.repair_context(recipe=recipe)
             photo = self.project.photo()
             repaired_native_fit = repair is not None and photo["engine"] == "native" and self.canvas.fit_mode
+            # The normal refinement callback never sets edited. A changed
+            # geometry can therefore get one small, mask-mapped frame first.
+            shown = self.shown_context or {}
+            geometry_proxy = (edited and repaired_native_fit and not full and not tone_edit
+                    and self._can_show_fit_proxy()
+                    and photo["source_mode"] == "rgb" and photo["id"] == shown.get("photo")
+                    and repair["receipt_sha256"] == shown.get("repair_plan_sha256")
+                    and recipe.get("measurement_method") in ("negpy", "smart_zonal")
+                    and any(recipe.get(k) != (shown.get("recipe") or {}).get(k)
+                            for k in ("output_roi", "crop", "output_orientation", "roi")))
+            if geometry_proxy:
+                tone_edit = engine_proxy = True
+                interactive_edge = 512
             defer_repair = (repair is not None and (self._tone_drag is not None or released_proxy)
                             and not full and tone_edit and interactive_edge is not None
-                            and not settled_drag and not engine_proxy and not self.compare.isChecked()
+                            and not settled_drag and not engine_proxy
                             and self._can_show_tone_frame())
             if defer_repair:
                 interactive_edge = min(interactive_edge, 704)
-            elif repair is not None and not (engine_proxy and photo["engine"] in ("nikon", "flex")):
+            elif repair is not None and not geometry_proxy and not (engine_proxy and photo["engine"] in ("nikon", "flex")):
                 interactive_edge = None
                 engine_proxy = False
             fit_edge = (self.native_fit_edge if tone_edit and not engine_proxy and not full and repair is None
@@ -5596,11 +5720,44 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             screen_auto_sharpen = (
                 tone_edit and self.step == 3 and not full and interactive_edge is None and not engine_proxy
                 and photo["engine"] == "native" and repair is None and self.canvas.fit_mode
-                and not self.compare.isChecked() and self._can_show_tone_frame() and auto_sharpen_enabled(recipe)
+                and self._can_show_tone_frame() and auto_sharpen_enabled(recipe)
             )
             self.last_error = None
             self._failed_preview = False
-            self.token += 1
+            fit_context = self.preview_context(recipe=recipe, repair_plan=repair)
+            cached = None
+            if not full and interactive_edge is None and not engine_proxy and hasattr(self, "retained_fits"):
+                from .workflow_retained_fit import fit_key
+
+                review = (self.step == 2 and photo["engine"] == "native" and not tone_edit
+                          and recipe.get("measurement_method") in ("zonal", "smart_zonal"))
+                base_key = fit_key(manifest, fit_context, repair, self.native_fit_edge, review=review)
+                key = self.retained_fits.variant(base_key, tone_edit)
+                fit_context["fit_cache_key"] = key
+                if key and self.canvas.fit_mode:
+                    pending = self.preview_contexts.get(self.token, {})
+                    if (pending.get("fit_cache_key") == key
+                            and pending.get("recipe_sha256") == fit_context["recipe_sha256"]
+                            and _base_frame_in_flight(self.live, self.token)):
+                        return
+                    if (self.base_display_pending and self.base_display_pending[1] == self.token
+                            and self._displaying_fit == (key, fit_context["recipe_sha256"])):
+                        return
+                    # Slider release and direct tool edits
+                    # bypass schedule_preview. Reuse only this exact grid.
+                    if self.geometry_role is None and self._tone_drag is None:
+                        cached = self.retained_fits.load(key)
+            if cached:
+                self._invalidate_edited_frame()
+            else:
+                self.token += 1
+            fit_context["generation"] = self.token
+            self.preview_contexts[self.token] = fit_context
+            self.preview_contexts = {k: v for k, v in self.preview_contexts.items() if k >= self.token - 16}
+            if cached:
+                fit_context.update(cached["context"], retained_fit=key, retained_metering=cached.get("metering"))
+                self.load_records(*cached["records"], context=fit_context, sample_step=cached["step"])
+                return
             warm_tone = (tone_edit and self.canvas.current is not None
                          and (self.preview_reusable or interactive_edge is not None or settled_drag))
             self.begin_preview_activity(self.token, quiet_for=0.18 if warm_tone else 0)
@@ -5611,15 +5768,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             }
             if not warm_tone:
                 self.mark_preview_pending(clear_detail=not full)
-            self.preview_contexts[self.token] = self.preview_context(recipe=recipe, repair_plan=repair)
-            if not full and interactive_edge is None and not engine_proxy and hasattr(self, "retained_fits"):
-                from .workflow_retained_fit import fit_key
-
-                fit_context = self.preview_contexts[self.token]
-                review = (self.step == 2 and photo["engine"] == "native" and not tone_edit
-                          and recipe.get("measurement_method") in ("zonal", "smart_zonal"))
-                base_key = fit_key(manifest, fit_context, repair, self.native_fit_edge, review=review)
-                fit_context["fit_cache_key"] = self.retained_fits.variant(base_key, tone_edit)
             if engine_proxy:
                 self.preview_contexts[self.token]["engine_proxy"] = True
                 if refine_tone:
@@ -5633,7 +5781,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.preview_contexts[self.token]["tone_stroke"] = self._tone_stroke
                 normal_edge = fit_edge if photo["engine"] == "native" else 1400
                 self.preview_contexts[self.token]["matched_fit_grid"] = interactive_edge == normal_edge
-            self.preview_contexts = {key: value for key, value in self.preview_contexts.items() if key >= self.token - 16}
             request = dict(
                 token=self.token,
                 manifest=str(manifest),
@@ -5648,9 +5795,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 **({"screen_auto_sharpen": True} if screen_auto_sharpen else {}),
                 **({"interactive_edge": interactive_edge} if interactive_edge is not None else {}),
                 **({"defer_repair": True} if defer_repair else {}),
-                **({"defer_reference": True} if not full and interactive_edge is None
-                   and (repair is None or repaired_native_fit)
-                   and not self.compare.isChecked() else {}),
+                defer_reference=True,
                 **({"review_zonal_highlights": True} if self.step == 2 and photo["engine"] == "native"
                    and interactive_edge is None and not full and not tone_edit
                    and recipe.get("measurement_method") in ("zonal", "smart_zonal") else {}),
@@ -5661,14 +5806,31 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             )
             if request.get("review_zonal_highlights"):
                 self.preview_contexts[self.token]["review_zonal_highlights"] = True
-            if not self.capture_feedback.submit(request):
+            if self.capture_feedback.submit(request):
+                # A local frame still supersedes older worker output. Let the
+                # same source finish warming for the exact frame on release.
+                active = self.live.active or {}
+                same = (active.get("manifest") == request["manifest"]
+                        and active.get("manifest_sha256") == request["manifest_sha256"])
+                self.live.invalidate(self.token, warm_recipe=recipe if same else None)
+            else:
                 self.live.submit(request)
         except Exception as error:
             self.set_preview_updating(False)
             self.preview_activity.finish(self.token, state="failed", message="预览失败：" + str(error))
             self.error(error)
 
+    def _dispatch_queued_tone_preview(self, token, context):
+        # A drag can return to the in-flight value. Release still owes the exact frame.
+        if (self._tone_drag is not None and token == self.token
+                and self._is_final_tone_context(context) and self._preview_recipe_matches(context)):
+            self.tone_preview_timer.stop()
+        else:
+            self.dispatch_tone_preview()
+
     def live_ready(self, event):
+        if self.engine_choice.receive(event):
+            return
         if binding := event.get("capture_binding"):
             self.capture_feedback.prime(binding)
         if event.get("viewport") is not None:
@@ -5684,7 +5846,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if context:
                 context["preview_quality"] = event.get("preview_quality") or {}
             if self.tone_preview_timer.isActive():
-                self.dispatch_tone_preview()
+                self._dispatch_queued_tone_preview(event["token"], context)
             self.receive_tone_frame(event, context)
             return
         if context and event.get("token") in (self._tone_release_token, self._tone_settle_generation):
@@ -5707,8 +5869,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             ((event.get("preview_quality") or {}).get("mode") in {"nikon-screen", "flex-screen"})
             or (isinstance(seconds, (int, float)) and seconds <= 1.5)
         )
-        if context is not None and event.get("reference_label"):
-            context["reference_label"] = event["reference_label"]
         if context is not None and event.get("preview_quality"):
             context["preview_quality"] = deepcopy(event["preview_quality"])
         if context is not None and event.get("native_print"):
@@ -5735,8 +5895,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         return (not self.closing and (self._tone_drag is not None or release) and context and photo
                 and photo["id"] == context["photo"] and photo["engine"] == context.get("engine")
                 and context.get("tone_stroke") == self._tone_stroke and self._can_show_tone_frame()
-                and (not context.get("preview_quality", {}).get("repair_deferred")
-                     or not self.compare.isChecked())
                 and (not release or self._is_final_tone_context(context)))
 
     def receive_tone_frame(self, event, context):
@@ -5786,6 +5944,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
 
         def read():
             try:
+                if self.closing or revision != self.display_revision or context.get("tone_stroke") != self._tone_stroke:
+                    return None
                 return self.display_cache.get_interactive_image(
                     event["records"][0], target, proof=proof,
                     reuse_for_settle=context.get("matched_fit_grid", False),
@@ -5853,13 +6013,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if not self.project.dirty()
             else source
         )
-        if current["sha256"] != source["sha256"]:
-            reference = source
-        elif "baseline__native" in sample.results:
-            reference = sample.record("native", "baseline")
-        else:
-            reference = {**source, "reference_label": "已保存版本"}
-        return current, reference
+        # Keep the two-record transport compatible with existing snapshots.
+        return current, current
 
     def load_records(
         self, current, reference, reset=False, sample_step=1, temporary=None,
@@ -5871,15 +6026,19 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         self.base_display_pending = (display_serial, token)
         activity = getattr(self, "preview_activity", None)
         context = deepcopy(context or self.preview_context())
+        placeholder_for = (context or {}).get("placeholder_for")
         if context is not None and temporary and temporary.get("reference_deferred") is True:
             context["reference_deferred"] = True
         reference_deferred = (context or {}).get("reference_deferred") is True
         retained = (context or {}).get("retained_fit")
+        self._displaying_fit = None if display_only or not context else (
+            retained or context.get("fit_cache_key"), context.get("recipe_sha256"),
+        )
         output_size = (context or {}).get("output_size")
         if (not temporary and not display_only and getattr(self, "step", None) == 3 and context
                 and context.get("engine") == "native" and getattr(self, "capture_feedback", None) is not None
                 and self.capture_feedback.key is None
-                and self.performance["idle_previews"] and not self.tasks.busy and not self.compare.isChecked()):
+                and self.performance["idle_previews"] and not self.tasks.busy):
             # A saved TIFF or retained Fit can appear before a worker has ever
             # started. Import it during display; the first edit still supplies
             # and authenticates its own source and capture proxy as usual.
@@ -5887,7 +6046,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         if not temporary and not retained and not display_only and current.get("shape"):
             output_size = [current["shape"][1], current["shape"][0]]
             context["output_size"] = output_size
-        if not temporary and not retained and not display_only and self.current_photo():
+        if not placeholder_for and not temporary and not retained and not display_only and self.current_photo():
             initial = self.current_photo()["initial_job"]
             job = self.project.saved_job() or (self.project.workspace.job(initial) if initial else None)
             if job:
@@ -5916,7 +6075,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             and not (activity is not None and activity.active)
             and not (self.live.active or self.live.pending)
         )
-        activity_claim = matching_generation or idle_display
+        activity_claim = not placeholder_for and (matching_generation or idle_display)
         activity_started = None
         if activity is not None and activity_claim:
             if not activity.active or activity.token != token:
@@ -5936,21 +6095,19 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 ))
             )
 
-        current, reference = deepcopy(current), deepcopy(reference)
+        current = deepcopy(current)
         source_step = current.get("display_source_step", 1)
         if not display_only and (temporary or self.pending_actual):
             # Worker packets already carry their sampling scale; a requested
             # full result must also replace any prior fit-only record hints.
             source_step = 1
             current.pop("display_source_step", None)
-            reference.pop("display_source_step", None)
         if (not temporary and not retained and not display_only and sample_step == 1
                 and not self.pending_actual):
             fit_step = saved_display_source_step(current)
             if fit_step is not None:
                 source_step = fit_step
                 current["display_source_step"] = source_step
-                reference["display_source_step"] = source_step
         effective_step = sample_step * source_step
         icc = self.display_icc
         target, proof = self.display_target, self.proof_space
@@ -5981,28 +6138,43 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 )
             return display_image(record, icc)
 
+        def generation_valid():
+            # Also checked on the serial pool before doing any I/O. Only
+            # inspect generation counters here, never Qt controls.
+            if self.closing:
+                return False
+            if display_only or placeholder_for:
+                return display_serial == self.display_serial and display_revision == self.display_revision
+            # A new proof profile still needs the source of the newest render.
+            return token == self.token
+
         def read():
             from .preview_requests_v44 import read_preview_metering
 
             prepared = lease
             try:
+                if not generation_valid():
+                    if prepared is not None:
+                        prepared.release()
+                    return None
+                if placeholder_for:
+                    return displayed(current)
                 metering = read_preview_metering(temporary) if temporary else None
                 if retained and not display_only and context.get("retained_metering"):
                     metering = self.retained_fits.metering(retained, context["retained_metering"])
                 if prepared is None:
                     prepared = self.snapshot_store.prepare(
-                        current, reference, context, sample_step,
+                        current, current, context, sample_step,
                         own_files=bool(temporary), worker_directory=worker_directory,
                         **({"pin_files": True} if retained else {}),
                     )
                 eager_scopes = want_scopes and not defer_scopes
                 current_result = displayed(prepared.current, include_scopes=eager_scopes)
+                if not generation_valid():
+                    prepared.release()
+                    return None
                 image, scopes = current_result if eager_scopes else (current_result, None)
-                other = None
-                if not reference_deferred:
-                    other = (image if prepared.current["sha256"] == prepared.reference["sha256"]
-                             else displayed(prepared.reference))
-                return image, other, prepared, scopes, metering
+                return image, None, prepared, scopes, metering
             except BaseException:
                 if prepared is not None:
                     prepared.release()
@@ -6016,8 +6188,21 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         def shown(result_token, images):
             if self.base_display_pending == (display_serial, result_token):
                 self.base_display_pending = None
-            prepared = images[2] if len(images) > 2 else None
+            if images is None:
+                return
             photo = self.current_photo()
+            if placeholder_for:
+                if current_display() and self.canvas.current is None:
+                    self.canvas.sample_scale = effective_step
+                    self.canvas.split = False
+                    self.canvas.set_images(images, None, ENGINES[context["engine"]] + " · 已保存版本 · 临时预览",
+                                           reset=True)
+                    self.canvas.set_output_size(*(output_size or (None, None)))
+                    self.image_presented.emit()
+                    if self.project.source_job(photo) is None:
+                        self._schedule_flatfield_hd_preview()
+                return
+            prepared = images[2] if len(images) > 2 else None
             if (self.closing or not photo or context.get("photo") != photo["id"]
                     or context.get("engine") != photo["engine"]
                     or (not display_only and result_token != self.token)):
@@ -6042,11 +6227,6 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if self.canvas.current is not None and not self.canvas.fit_mode:
                 self.canvas.zoom *= effective_step / self.canvas.sample_scale
             self.canvas.sample_scale = effective_step
-            self.canvas.reference_name = (
-                context.get("reference_label")
-                or reference.get("reference_label")
-                or "调整前／原生"
-            )
             from .native_print_metrics import print_caption
             native_caption = (print_caption(context.get("native_print"))
                               if context.get("engine") == "native" else "")
@@ -6071,13 +6251,11 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             if not display_only:
                 self.current_record = current if not (temporary or retained) else None
                 if not (temporary or retained):
-                    self.last_display_records = (current, reference, sample_step)
+                    self.last_display_records = (current, current, sample_step)
             self.shown_context = context
             self.shown_display = (display_revision, proof)
             self.shown_scopes = images[3] if len(images) > 3 else None
             self.tone_visible_context = None
-            if hasattr(self, "compare"):
-                self._sync_comparison()
             if repaint_settled_fit:
                 self.canvas.repaint()
                 if self._tone_sync_pending and self._tone_drag is None:
@@ -6163,18 +6341,23 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                             archive_lease.release()
 
                     self.idle_pool.start(Work(result_token, archive_fit))
-            if matches and temporary and temporary.get("capture_binding"):
-                self.capture_feedback.warm_displayed_base(temporary["capture_binding"], context)
+            if (matches and not display_only and getattr(self, "capture_feedback", None) is not None
+                    and (not temporary or temporary.get("capture_binding"))):
+                self.capture_feedback.warm_displayed_base((temporary or {}).get("capture_binding"), context)
             self.queue_idle_previews()
-            if reference_deferred and hasattr(self, "compare") and self.compare.isChecked():
-                # A/B may have been enabled during a current-only render. Keep
-                # the new frame and request its comparison after it is shown.
-                QTimer.singleShot(0, self._request_comparison)
+            if (self.geometry_role == "crop" and result_token == self.token
+                    and getattr(self, "_crop_waiting_for_base", None) == result_token):
+                self._crop_waiting_for_base = None
+                self.request_preview()
 
         work.signals.done.connect(shown)
         def failed(result_token, message):
             if self.base_display_pending == (display_serial, result_token):
                 self.base_display_pending = None
+            if placeholder_for:
+                if current_display() and self.project.source_job() is None:
+                    self._schedule_flatfield_hd_preview()
+                return
             if (display_serial == self.display_serial and display_revision == self.display_revision
                     and owns_activity()):
                 if retained and not display_only:
@@ -6196,11 +6379,8 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
         def current_display():
             photo = self.current_photo()
             return bool(photo and context and context.get("photo") == photo["id"]
-                        and (not display_only or (
-                            display_serial == self.display_serial
-                            and display_revision == self.display_revision
-                        ))
-                        and (display_only or token == self.token))
+                        and (not placeholder_for or placeholder_for == photo["engine"])
+                        and generation_valid())
 
         WorkflowWindow._start_display_work(
             self, work, current_display, abandon, lambda message: failed(token, message),
@@ -6227,6 +6407,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
                 self.retry_button.setEnabled(True)
 
     def preview_failed(self, token, message):
+        trial = self.engine_choice.active
+        if trial and trial.get("submitted") and trial["token"] == token:
+            self.engine_choice.cancel()
+            return
         ctx = self.preview_contexts.get(token, {})
         if token == self.token and not self.closing and ctx.get("engine_proxy"):
             self.request_preview(tone_edit=bool(ctx.get("refine_tone")))
@@ -6246,36 +6430,10 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             return
         self.base_display_failed(token, message)
 
-    def _comparison_frame_matches(self):
+    def _shown_frame_matches(self):
         shown = self.shown_context
         return bool(shown and getattr(self, "shown_display", None) == (self.display_revision, self.proof_space)
                     and WorkflowWindow._preview_recipe_matches(self, shown))
-
-    def _sync_comparison(self):
-        self.canvas.split = bool(self.compare.isChecked() and self.canvas.reference is not None
-                                 and self._comparison_frame_matches())
-
-    def _request_comparison(self):
-        if (self.closing or self.tasks.busy or self.geometry_role is not None or not self.compare.isChecked()
-                or self.canvas.reference is not None or not self._comparison_frame_matches()
-                or not self.shown_context.get("reference_deferred")
-                or self.preview_timer.isActive() or self.base_display_pending
-                or any(packet and packet.get("token") == self.token and "viewport" not in packet
-                       for packet in (self.live.active, self.live.pending))):
-            return
-        self.request_preview(tone_edit=self.shown_context.get("tone_edit") is True)
-        self.status_message("正在载入 A/B 对比…")
-
-    def toggle_compare(self):
-        if (self.compare.isChecked()
-                and (getattr(self, "tone_visible_context", None) or {}).get("preview_quality", {}).get("repair_deferred") is True):
-            self.canvas.set_interactive_image(None)
-            self.tone_visible_context = None
-        self._sync_comparison()
-        if self.compare.isChecked():
-            self.canvas.refresh_detail_comparison()
-        self.canvas.update()
-        self._request_comparison()
 
     def choose_export_engines(self):
         from .workflow_export_dialog import ExportEnginesDialog
@@ -6308,7 +6466,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             destination = Path(self.export_directory.text()).expanduser().resolve()
             request = self.project.export_request(destination)
             destination.mkdir(parents=True, exist_ok=True)
-            self.stop_preview()
+            self.cancel_preview()
             self.tasks.start(request)
             self.sync_controls()
         except Exception as error:
@@ -6321,7 +6479,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             destination = Path(self.export_directory.text()).expanduser().resolve()
             request = self.project.export_previous_highlight_request(destination)
             destination.mkdir(parents=True, exist_ok=True)
-            self.stop_preview()
+            self.cancel_preview()
             self.tasks.start(request)
             self.sync_controls()
         except Exception as error:
@@ -6385,7 +6543,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
             )
             from .repair_bridge import DEFAULT_BACKEND
 
-            self.stop_preview()
+            self.cancel_preview()
             preparing.update_progress(
                 {"message": "正在检测尘点、划痕与纤维…"}
             )
@@ -6427,7 +6585,7 @@ class WorkflowWindow(FlatfieldUI, EditHistoryUI, QMainWindow):
     def _show_confirmed_repair(self, source):
         """Invalidate every older frame, including the same recipe before review."""
         current = self.project.confirmed_record(source)
-        self.stop_preview()
+        self.cancel_preview()
         self.detail_contexts.clear()
         self.preview_contexts.clear()
         self.canvas.clear_detail()
@@ -6501,7 +6659,7 @@ def main():
     prepare_plugins()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("PURE RGB")
-    app.setApplicationDisplayName("PURE RGB")
+    app.setApplicationDisplayName("PURE RGB 正式版")
     from .workflow_system_theme import body_font
 
     app.setFont(body_font())
@@ -6540,7 +6698,7 @@ def main():
         window.update_notice.show_installed_release()
     if plan.restore_candidate is None:
         QTimer.singleShot(0, window.auto_import.resume)
-        window.update_notice.schedule()
+        window.update_notice.hide()
     if args.settings:
         window.open_settings()
         window.settings_panel.tabs.setCurrentIndex(
@@ -6585,7 +6743,7 @@ def main():
             if show_release_notes:
                 restored.update_notice.show_installed_release()
             QTimer.singleShot(0, restored.auto_import.resume)
-            restored.update_notice.schedule()
+            restored.update_notice.hide()
         else:
             # User chose "否，新建空白项目": keep the already-open blank workspace.
             if plan.preferences is not None:
@@ -6593,7 +6751,7 @@ def main():
                 write_json(preferences, plan.preferences)
             if show_release_notes:
                 window.update_notice.show_installed_release()
-            window.update_notice.schedule()
+            window.update_notice.hide()
 
     def _finish_splash():
         splash.close()

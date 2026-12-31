@@ -1,6 +1,7 @@
 """Photo edit commands and a preview toolbar that fits narrow workspaces."""
 
 from pathlib import Path
+import sys
 
 from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QIcon, QKeySequence
@@ -56,7 +57,17 @@ class EditHistoryUI:
         self.undo_action.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.Undo))
         self.undo_action.triggered.connect(self.undo_edit)
         self.redo_action = QAction("重做", self)
-        self.redo_action.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.Redo))
+        redo = QKeySequence.keyBindings(QKeySequence.StandardKey.Redo)
+        if sys.platform == "darwin":
+            # On macOS Qt maps Ctrl to Command, and Meta to Control.
+            primary = QKeySequence("Ctrl+Shift+Z")
+            redo = [primary] + [key for key in redo if key != primary]
+            self.fullscreen_action = self.menuBar().addMenu("窗口").addAction("切换全屏")
+            self.fullscreen_action.setShortcut(QKeySequence("Meta+Ctrl+F"))
+            self.fullscreen_action.triggered.connect(
+                lambda: self.setWindowState(self.windowState() ^ Qt.WindowState.WindowFullScreen)
+            )
+        self.redo_action.setShortcuts(redo)
         self.redo_action.triggered.connect(self.redo_edit)
         self.edit_menu.addAction(self.undo_action)
         self.edit_menu.addAction(self.redo_action)

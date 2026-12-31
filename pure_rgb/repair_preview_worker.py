@@ -1,5 +1,6 @@
 """A live worker's reusable bridge to the installed PURE Neg screen-size healer."""
 
+from collections import OrderedDict
 import json
 from pathlib import Path
 import socket
@@ -20,8 +21,14 @@ class RepairPreviewWorker:
         self.connection = None
         self.backend_stamp = None
         self.mapped_mask = None
+        self.patches = OrderedDict()
 
     def close(self):
+        self.patches.clear()
+        self.release_session()
+
+    def release_session(self):
+        """Release raster state and transport, preserving only verified sparse patches."""
         self.mapped_mask = None
         self.backend_stamp = None
         if self.connection is not None:
@@ -34,8 +41,11 @@ class RepairPreviewWorker:
             self.process = None
 
     def _connect(self, root, backend_stamp):
-        if (self.process is not None and self.process.poll() is None
-                and self.backend_stamp == backend_stamp):
+        if self.process is not None and self.backend_stamp == backend_stamp:
+            # Use the same verified fallback whether EOF arrives during the
+            # next transfer or the old child already exited between frames.
+            if self.process.poll() is not None:
+                raise ConnectionError("除尘预览进程已退出")
             return
         if self.process is not None:
             self.close()
@@ -93,5 +103,5 @@ class RepairPreviewWorker:
             return actual, result
         except BaseException:
             # A partial request or cancelled healer cannot serve the next frame.
-            self.close()
+            self.release_session()
             raise

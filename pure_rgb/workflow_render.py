@@ -513,9 +513,12 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
         # These Native-only renders produce their own RGB16 and export tags.
         # Legacy highlight needs the same export settings, while only the
         # other engines consume the neutral reference pixels.
-        ordinary_native_edits = native_overrides and not any((
-            float_controls, highlight_controls, recipe.get("native_film"),
-        ))
+        profile = recipe.get("native_film")
+        # checked_recipe validated the strength. A nonzero profile always
+        # produces an adjusted export below, even without creative edits.
+        ordinary_native_edits = not (float_controls or highlight_controls) and (
+            profile["strength"] > 0 if profile else bool(native_overrides)
+        )
         skip_neutral_native = (
             only_mode == "native"
             and (headroom or print_ev or tonal_evs or spatial_controls or highlight_controls or ordinary_native_edits)
@@ -585,7 +588,6 @@ def render(request, *, emit_callback=None, prepared_source=None, flatfield_draft
         highlight_info = None
         headroom_info = None
         with span("native_film_context"):
-            profile = recipe.get("native_film")
             if smart and profile and checked_film(profile)["strength"]:
                 # The adjusted measurement below includes both the film matrix and native trims.
                 from negpy.features.exposure.normalization import effective_crosstalk_matrix

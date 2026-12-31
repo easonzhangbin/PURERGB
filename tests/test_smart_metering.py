@@ -2,14 +2,14 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from negpy.features.exposure import normalization as norm
+from negpy.features.process.models import ProcessMode, per_channel_point_offsets
+from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
+
 from pure_rgb.immutable_source_v44 import ImmutableSourceCertificate
 from pure_rgb.measurement_method import original_window
 from pure_rgb.smart_metering import smart_density_window, smart_pixel_support
 from pure_rgb.workflow_ui_model import metering_document
-
-from negpy.features.exposure import normalization as norm
-from negpy.features.process.models import ProcessMode, per_channel_point_offsets
-from negpy.kernel.system.config import DEFAULT_WORKSPACE_CONFIG
 
 
 ROI = (18, 12, 1144, 168)
@@ -166,3 +166,26 @@ def test_supplied_mask_never_falls_back_to_entire_frame():
     positive = replace(cfg, process=replace(cfg.process, process_mode=ProcessMode.BW))
     with pytest.raises(ValueError, match="彩色负片"):
         smart_density_window(image, positive, ROI, doc)
+
+
+def test_odd_roi_smart_mask_uses_same_centre_and_outer_rows_as_negpy():
+    image = source()
+    cfg = DEFAULT_WORKSPACE_CONFIG
+    roi = (18, 12, 1145, 169)
+    # A 2x2 cell on odd dimensions discards the centre line on each axis.
+    yy, xx = np.delete(np.arange(157), 78), np.delete(np.arange(1127), 563)
+    doc = metering_document(excluded_rois=[[87, 31, 264, 95], [808, 100, 949, 152]])
+    support = smart_pixel_support(image.shape, roi, doc)[np.ix_(yy, xx)]
+    blocks = support.reshape(78, 2, 563, 2)
+    full, any_kept = blocks.all(axis=(1, 3)), blocks.any(axis=(1, 3))
+    mixed = np.repeat(np.repeat(any_kept & ~full, 2, axis=0), 2, axis=1)
+    logs = norm.to_log_density(image[12:169, 18:1145])
+    packet = np.concatenate((np.repeat(norm._block_median_grid(logs)[full], 4, axis=0),
+                             logs[np.ix_(yy, xx)][mixed & support])).reshape(-1, 1, 3)
+    expected = norm.analyze_log_exposure_bounds_from_log(
+        packet, None, 0.0, cfg.process.luma_range_clip, cfg.process.color_range_clip
+    )
+    actual = smart_density_window(image, cfg, roi, doc)
+    assert actual.metadata["selected_pixels"] == support.sum()
+    np.testing.assert_allclose(actual.metadata["base_log_dense"], expected.floors, atol=1e-6, rtol=0)
+    np.testing.assert_allclose(actual.metadata["base_log_thin"], expected.ceils, atol=1e-6, rtol=0)

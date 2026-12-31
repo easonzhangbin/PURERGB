@@ -181,17 +181,17 @@ class RetainedFitStore:
 
     @staticmethod
     def variant(key, tone_edit):
-        return _digest([key, "tone" if tone_edit else "normal"]) if key else None
+        grid = "tone" if tone_edit else "normal"
+        return _digest([key, grid]) if key else None
 
     def latest(self, key, *, review=False, require_review_evidence=False):
-        keys = [self.variant(key, False)]
-        if not review:
-            keys.append(self.variant(key, True))
         candidates = []
-        for variant in keys:
+        for tone in ((False,) if review else (False, True)):
+            variant = self.variant(key, tone)
             if variant:
                 try:
-                    candidates.append(((self.root / variant / "frame.json").stat().st_mtime_ns, variant))
+                    stamp = (self.root / variant / "frame.json").stat().st_mtime_ns
+                    candidates.append((stamp, variant))
                 except OSError:
                     pass
         for _, variant in sorted(candidates, reverse=True):
@@ -235,7 +235,7 @@ class RetainedFitStore:
                     self._link_or_copy(Path(record["path"]), partial / name)
                 records.append({**record, "path": name})
             metadata = {field: context[field] for field in (
-                "output_size", "preview_quality", "reference_label", "reference_deferred", "native_print", "review_zonal_highlights",
+                "output_size", "preview_quality", "tone_edit", "reference_label", "reference_deferred", "native_print", "review_zonal_highlights",
             ) if field in context}
             # A full Native anchor with the regular 1400-edge sample grid and
             # the source-derived matte already satisfies a measurement review.

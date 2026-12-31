@@ -157,7 +157,7 @@ def checked_spatial_controls(document):
         _require(
             type(mask) is dict
             and not set(mask)
-            - {"shape", "vertices", "stops", "feather", "invert", "enabled"},
+            - {"shape", "vertices", "stops", "feather", "invert", "enabled", "cyan", "magenta", "yellow"},
             "Unknown local exposure mask field",
         )
         _require(

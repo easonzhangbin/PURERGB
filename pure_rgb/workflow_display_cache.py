@@ -318,6 +318,21 @@ class DisplayImageCache:
                     return image
         raise ValueError("样片在显示读取期间持续变化，请重试预览")
 
+    def cached_rgb16(self, record, *, source_step=1):
+        """Borrow the verified, unrotated pre-ICC grid without opening a TIFF."""
+        try:
+            path = Path(record["path"]).resolve(strict=True)
+            identity = _file_identity(path)
+            key = (str(path), record["sha256"], identity, source_step, None)
+            with self._lock:
+                source = self._sources.get(key)
+                if source is None or source.pixels.flags.writeable or _file_identity(path) != identity:
+                    return None
+                self._touch("source", key)
+                return source.pixels, source.icc
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+
     def get_image(
         self, record, target, proof="off", full=True, max_edge=2048, sample_step=1,
         source_step=1, include_scopes=False, scope_orientation=None,

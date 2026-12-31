@@ -61,13 +61,39 @@ def engine_return(headroom_window, generated_triplet, tmp_path, monkeypatch):
     return window, requests, variant
 
 
-def test_return_in_fit_view_displays_cached_engine_without_rendering(engine_return):
+@pytest.mark.parametrize("idle_previews", [True, False])
+def test_return_in_fit_view_displays_cached_engine_without_rendering(engine_return, idle_previews, monkeypatch):
     window, requests, variant = engine_return
+    window.performance["idle_previews"] = idle_previews
+    starts = []
+    monkeypatch.setattr(window.live, "prepare_runtime", lambda: starts.append(True))
     window.engine_choice.setCurrentIndex(window.engine_choice.findData("native"))
     wait_until(lambda: (window.shown_context or {}).get("retained_fit") == variant)
     assert window.canvas.fit_mode and window.canvas.sample_scale == 4
     assert window.shown_context["recipe_sha256"] == window.preview_context()["recipe_sha256"]
     assert not requests
+    assert bool(starts) is idle_previews
+
+
+def test_preparing_runtime_does_not_read_a_photo_and_is_released_on_close(headroom_window, monkeypatch):
+    from PyQt6.QtCore import QProcess
+    from pure_rgb import live_preview
+
+    class WaitingProcess(QProcess):
+        def start(self, program, arguments):
+            super().start("/bin/cat", [])
+
+    monkeypatch.setattr(live_preview, "QProcess", WaitingProcess)
+    live = headroom_window.live
+    live.prepare_runtime()
+    wait_until(lambda: live.process.state() == QProcess.ProcessState.Running)
+    worker = live.process
+    live.invalidate(live.latest + 1)
+    live.prepare_runtime()
+    assert live.process is worker and not live.active and not live.pending and not live.cached_source_context
+    assert not worker.bytesToWrite() and not worker.bytesAvailable()
+    live.shutdown()
+    wait_until(lambda: live.process is None)
 
 
 def test_return_uses_verified_fit_then_requests_only_visible_pixels_at_100_percent(engine_return):
@@ -89,16 +115,14 @@ def test_return_uses_verified_fit_then_requests_only_visible_pixels_at_100_perce
     assert requests[-1]["viewport"]["sample_step"] == 1
 
 
-def test_return_in_comparison_loads_missing_reference_after_the_cached_frame(engine_return):
+def test_return_to_cached_engine_never_requests_a_second_frame(engine_return):
     window, requests, variant = engine_return
-    window.compare.setChecked(True)
     window.engine_choice.setCurrentIndex(window.engine_choice.findData("native"))
-    wait_until(lambda: (window.shown_context or {}).get("retained_fit") == variant and bool(requests))
+    wait_until(lambda: (window.shown_context or {}).get("retained_fit") == variant)
+    from PyQt6.QtCore import QCoreApplication
+    QCoreApplication.processEvents()
     assert window.canvas.reference is None and not window.canvas.split
-    assert len(requests) == 1
-    request = requests[0]
-    assert request["mode"] == "native" and not request["full_resolution"]
-    assert not request.get("defer_reference") and not request.get("engine_proxy")
+    assert not requests and not window.preview_timer.isActive()
 
 
 def test_late_cached_display_cannot_replace_new_engine_or_its_metering(engine_return, monkeypatch):

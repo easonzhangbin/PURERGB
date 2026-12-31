@@ -1,15 +1,10 @@
-"""Original-width Native USM bands for exact saved-image detail samples.
-
-Keeping both the full original row width and the SDK's original row-band
-boundaries preserves its SIMD/FMA tails and float64 box-gradient recurrence.
-The caller samples only after this original dense band has been processed.
-"""
+"""Sample full-width Native USM bands with enough neighbouring rows for sharpening."""
 
 import numpy as np
 import negpy_core
 
 from negpy.domain.interfaces import PipelineContext
-from negpy.features.lab.logic import _usm_sharpening_block, apply_saturation, gaussian_kernel_1d
+from negpy.features.lab.logic import apply_usm_sharpening, apply_saturation, gaussian_kernel_1d
 from negpy.kernel.system.config import render_scale_factor
 
 from .film_density_domain_v45 import film_domain_for
@@ -20,13 +15,10 @@ from .native_spatial_v30 import _SpatialEngine
 class _USMBandEngine(_SpatialEngine):
     def _run_stage(self, image, config, cache_field, processor_fn, context, pipeline_changed):
         if cache_field == "lab":
-            # Same PhotoLab order as the SDK, but its outer _map_row_blocks
-            # has already selected this exact original-width expanded band.
-            # Calling apply_usm_sharpening here would partition it a second time.
             def original_band_lab(img, ctx):
                 if config.saturation != 1.0 or config.skin_protection > 0:
                     img = apply_saturation(img, config.saturation, config.skin_protection)
-                img = _usm_sharpening_block(img, config.sharpen,
+                img = apply_usm_sharpening(img, config.sharpen,
                                             config.sharpen_radius, config.sharpen_masking)
                 return negpy_core.clip01(np.ascontiguousarray(img, dtype=np.float32))
 

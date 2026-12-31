@@ -83,9 +83,7 @@ def native_specs():
             add(f"{region}_{color}", f"{label} · {name}", "色彩平衡")
     for field, title, default, low, high in (
         ("toe", "趾部强度", 0, -1, 1),
-        ("toe_width", "趾部宽度", 2.5, 0.1, 5),
         ("shoulder", "肩部强度", 0, -1, 1),
-        ("shoulder_width", "肩部宽度", 2.5, 0.1, 5),
         ("midtone_gamma", "中间调曲线", 0, -0.5, 0.5),
         ("dye_separation", "染料分离", 1, 0.5, 1.5),
         ("separation_damping", "分离阻尼", 0, 0, 1),
@@ -110,8 +108,6 @@ def native_specs():
             ("highlight_grade", "高光反差", 50, 1),
             ("toe", "趾部", 1, 0.01),
             ("shoulder", "肩部", 1, 0.01),
-            ("toe_width", "趾部宽度", 2, 0.01),
-            ("shoulder_width", "肩部宽度", 2, 0.01),
             ("midtone_gamma", "中间调", 0.5, 0.01),
             ("dye_separation", "染料分离", 0.4, 0.01),
         ):
@@ -150,6 +146,11 @@ def native_specs():
 
 
 NATIVE_SPECS = native_specs()
+_LEGACY_WIDTHS = {
+    f"exposure.{knee}_width{suffix}": (0, -2, 2) if suffix else (2.5, 0.1, 5)
+    for knee in ("toe", "shoulder")
+    for suffix in ("", "_trim_red", "_trim_green", "_trim_blue")
+}
 OUTPUT_SPECS = (
     Control("exposure_ev", "该模式曝光", "正像调整", 0.0, -4, 4, 0.05),
     Control("red_ev", "R 通道平衡", "正像调整", 0.0, -2, 2, 0.01),
@@ -240,8 +241,16 @@ def checked_controls(document, specs):
         raise ValueError("不支持的专业控件配方版本")
     values = document["values"]
     allowed = {s.key: s for s in specs}
-    if not isinstance(values, dict) or set(values) - allowed.keys():
+    if not isinstance(values, dict):
         raise ValueError("专业控件包含未支持字段")
+    extra = values.keys() - allowed.keys()
+    if extra:
+        from .positive_post import POST_SPECS
+
+        if not extra <= _LEGACY_WIDTHS.keys() or (specs is not NATIVE_SPECS and specs is not POST_SPECS):
+            raise ValueError("专业控件包含未支持字段")
+        for key in extra:
+            allowed[key] = Control(key, "", "", *_LEGACY_WIDTHS[key])
     result = {}
     for key, value in values.items():
         spec = allowed[key]
@@ -260,6 +269,19 @@ def checked_controls(document, specs):
         # An explicit zero also replaces the legacy highlight path for this photo.
         if value != spec.default or key == HEADROOM_STRENGTH:
             result[key] = value
+    if extra:
+        # NegPy 0.72 folds the print widths into its two knees. Positive
+        # transfers already used a fixed width. Never edit the saved recipe.
+        from negpy.domain.migrations import migrate_flat_config
+
+        keys = extra | {"exposure.toe", "exposure.shoulder"}
+        flat = {key.removeprefix("exposure."): result.pop(key) for key in keys if key in result}
+        flat.setdefault("toe_width", 2.5)  # sparse recipes omit defaults
+        flat["positive_source"] = specs is POST_SPECS
+        migrated = migrate_flat_config(flat)
+        for knee in ("toe", "shoulder"):
+            if migrated.get(knee):
+                result["exposure." + knee] = migrated[knee]
     return {"version": 1, "values": result}
 
 
