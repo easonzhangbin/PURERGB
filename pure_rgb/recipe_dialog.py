@@ -33,8 +33,7 @@ from .workspace import (
     checked_flex_research_controls,
     checked_nikon_research_controls,
 )
-from .flatfield import FILE_FILTER, RAW_EXTENSIONS
-from .raw_import import file_identity
+from .flatfield import FILE_FILTER, MONO_FILE_FILTER, RAW_EXTENSIONS, calibration_source
 from .preview_data import ROOT
 from .tasks import Tasks
 from .workflow_combo import WorkflowComboBox as QComboBox
@@ -279,7 +278,8 @@ class RecipeDialog(QDialog):
             self.flat_tasks.cancel()
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择单张平场 RAW 或已有增益 NPZ", "", FILE_FILTER
+            self, "选择单张平场 RAW 或已有增益 NPZ", "",
+            MONO_FILE_FILTER if self._raw_import_policy.get("raw_import") == "standard-mono-v1" else FILE_FILTER,
         )
         if path:
             self.import_flat(path)
@@ -299,13 +299,18 @@ class RecipeDialog(QDialog):
             ROOT / "outputs/flatfield-imports",
         )
         directory = root / "calibrations" / uuid.uuid4().hex
+        try:
+            calibration = calibration_source(path, self._raw_import_policy.get("raw_import"))
+        except (OSError, ValueError) as error:
+            self.flat_status.setText(str(error))
+            return
         self.flat_status.setText("正在解码 RAW 并生成平场增益…")
         self.choose_flat_button.setText("取消导入")
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
         self.flat_tasks.start(
             {
                 "action": "flatfield_import",
-                "calibration": {"path": str(path), "file_identity": file_identity(path)},
+                "calibration": calibration,
                 "directory": str(directory),
                 "targets": [p for group in self.groups for p in group],
             }

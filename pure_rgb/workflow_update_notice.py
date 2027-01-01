@@ -85,8 +85,8 @@ class UpdateNotice(QWidget):
         self._release_url = f"{release.RELEASES_URL}/tag/v{release.APP_VERSION}"
         self.message.setText(
             f"已更新到 PURE RGB {release.APP_VERSION}\n"
-            "在修整审核中选择灰尘类型、检测项目和灵敏度，点按蒙版可撤销单处识别。\n"
-            "使用 FibreNet + v8 需另行安装 PURE Neg 0.4.11 或更新版本。"
+            "已修复安装后普通用户无法启动的问题。\n"
+            "单色 RGB 的平场矫正现可直接导入单通道 DNG，自动生成并复用增益。"
         )
         self.open_button.setText("查看更新说明")
         self.show()

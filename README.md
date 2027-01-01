@@ -6,9 +6,15 @@ PURE RGB 基于 [NegPy](https://github.com/marcinz606/NegPy) 开发，感谢 mar
 
 **PURE RGB** is a film digitization workbench from StudioPURE for Macs with Apple silicon, designed for trichrome camera scanning. It aligns three RAW captures of the same negative frame, one under each of red, green, and blue light, and combines them into a color positive. The workflow covers film base measurement, flat-field correction, negative conversion, color grading, dust removal and review, selection across an entire roll, and 16-bit TIFF export with an embedded ICC profile. The NegPy-based print engine uses negative density to preserve highlight detail and lets you adjust print exposure while keeping the original color balance.
 
-[下载 0.2.14 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.14.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
+[下载 0.2.15 / Download](https://github.com/easonzhangbin/PURERGB/releases/latest) · [中文使用指南](docs/OPERATING_MANUAL.zh-CN.md) · [本版改进 / Release notes](docs/releases/0.2.15.md) · [捐赠 StudioPURE 项目](SUPPORT.md)
 
 ![PURE RGB 转换调色工作台。中央的 3 倍放大镜显示石雕纹理，左侧调节参数，右侧查看输出波形。](docs/images/color-workbench.png)
+
+## 0.2.15 · 安装修复与单色平场 / Startup fix and monochrome flat fields
+
+若安装 0.2.13 或 0.2.14 后无法启动，请退出应用并直接安装 [0.2.15](https://github.com/easonzhangbin/PURERGB/releases/tag/v0.2.15)。无需删除项目或重置设置。单色 RGB 工作流现在可直接选择同机位拍摄的单通道 DNG 平场。
+
+If the previous installer left the app unable to launch, install 0.2.15 over it. Keep your projects and settings. Monochrome RGB now accepts a single-channel DNG as a flat-field reference.
 
 ## 0.2.14 · 除尘与点位审核 / Dust detection and spot review
 
@@ -163,14 +169,14 @@ Orientation and crop edits reuse compatible metering and preview data. Engine sw
 
 ## 安装与启动
 
-**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.14/PURE-RGB-0.2.14-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
+**Apple 芯片 Mac 下载，要求 macOS 14 或更新版本**。打开 PKG 后按 macOS 安装助手指引安装到「应用程序」。安装包包含运行环境。PKG 没有 Developer ID Installer 签名，应用使用本机临时签名，尚未通过 Apple 公证。若首次打开时 macOS 提示无法验证开发者，先核对发布页上的 SHA-256。如确定来自本项目，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，按当时的系统提示确认。 [下载 PKG 安装助手](https://github.com/easonzhangbin/PURERGB/releases/download/v0.2.15/PURE-RGB-0.2.15-macos-arm64.pkg) · [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
 ### 从源码运行
 
-需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.14 正式版源码。
+需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/)、稳定版 [Rust 工具链](https://rust-lang.org/tools/install/) 和 Apple 命令行开发者工具。可用 `xcode-select --install` 安装 Apple 工具。准备好这些工具后，再执行以下命令。安装脚本使用 Python 3.13 和固定依赖，首次编译可能需要数分钟。下面的命令取得 0.2.15 正式版源码。
 
 ```bash
-git clone --branch v0.2.14 https://github.com/easonzhangbin/PURERGB.git
+git clone --branch v0.2.15 https://github.com/easonzhangbin/PURERGB.git
 cd PURERGB
 python3 bootstrap.py
 ./PURE\ RGB.command
@@ -179,7 +185,7 @@ python3 bootstrap.py
 要在 Finder 里启动，可在本机完成上述安装后构建应用。该应用仍使用构建时的源码目录和虚拟环境。
 
 ```bash
-vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.14.app"
+vendor/negpy/.venv/bin/python tools/build_local_test_app.py "$HOME/Applications/PURE RGB 0.2.15.app"
 ```
 
 应用在启动后及持续运行期间每 24 小时查询 GitHub 正式发布通道。点击「查看更新」阅读说明并下载安装，也可以在 macOS 的 PURE RGB 菜单中主动检查。

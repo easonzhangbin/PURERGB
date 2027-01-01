@@ -19,9 +19,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .flatfield import FILE_FILTER, FLATFIELD_STRENGTH_MAX, FLATFIELD_STRENGTH_MIN, RAW_EXTENSIONS
+from .flatfield import (
+    FILE_FILTER, MONO_FILE_FILTER, FLATFIELD_STRENGTH_MAX, FLATFIELD_STRENGTH_MIN,
+    RAW_EXTENSIONS, calibration_source,
+)
 from .native import sha256
-from .raw_import import file_identity
 from .workflow_combo import WorkflowComboBox as QComboBox
 from .motion_sliders import ScrubberControl
 
@@ -42,7 +44,7 @@ def flatfield_support(photo):
     if photo["base"].get("raw_import") == "standard-cfa-dng-v1":
         return False, "CFA DNG 尚未接通此平场链；RGB RW2 可用。"
     if photo["base"].get("raw_import") == "standard-mono-v1":
-        return True, "单色 RGB 可使用带完整传感器画幅记录的平场增益 NPZ。"
+        return True, "单色 RGB 可选择同机位的单色 DNG 平场，或带完整传感器画幅记录的增益 NPZ。"
     return True, "使用同机位、镜头、光圈与对焦状态的均匀白光参考；先移开底片。"
 
 
@@ -428,8 +430,8 @@ class FlatfieldUI:
         if self.tasks.busy or not flatfield_support(self.current_photo())[0]:
             return
         mono = self.current_photo()["base"].get("raw_import") == "standard-mono-v1"
-        title = "选择平场增益 NPZ" if mono else "选择单张白光平场 RAW 或增益 NPZ"
-        file_filter = "增益 NPZ (*.npz *.NPZ)" if mono else FILE_FILTER
+        title = "选择单色平场 DNG 或增益 NPZ" if mono else "选择单张白光平场 RAW 或增益 NPZ"
+        file_filter = MONO_FILE_FILTER if mono else FILE_FILTER
         path, _ = QFileDialog.getOpenFileName(self, title, "", file_filter)
         if path:
             self.import_flatfield(path)
@@ -445,12 +447,10 @@ class FlatfieldUI:
             return
         try:
             path = Path(path).resolve(strict=True)
-            if photo["base"].get("raw_import") == "standard-mono-v1" and path.suffix.lower() != ".npz":
-                raise ValueError("单色 RGB 需要带传感器画幅记录的增益 NPZ。")
             if path.suffix.lower() not in (*RAW_EXTENSIONS, ".npz"):
                 raise ValueError("请选择平场 RAW 或增益 NPZ。")
             request = dict(action="flatfield_import", photo=photo["id"],
-                calibration=dict(path=str(path), file_identity=file_identity(path)), freeze_gain=True,
+                calibration=calibration_source(path, photo["base"].get("raw_import")), freeze_gain=True,
                 directory=str(self.project.workspace.root / "calibrations" / uuid.uuid4().hex),
                 targets=deepcopy(photo["base"]["raw"]))
             self.stop_preview()

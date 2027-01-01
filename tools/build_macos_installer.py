@@ -6,6 +6,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import xml.etree.ElementTree as ET
@@ -38,6 +39,26 @@ def write_zip_assistant(app, output):
     output.chmod(0o755)
 
 
+def prepare_permissions(root):
+    # Installer owns the deployed files as root. Change only the private staging
+    # tree. X preserves executable tools without making data files executable.
+    subprocess.run(["/bin/chmod", "-R", "-P", "a+rX", root], check=True)
+
+
+def check_permissions(listing):
+    """Check the component BOM, independently of the builder's account."""
+    if not listing.strip():
+        raise ValueError("安装包没有文件清单")
+    for line in listing.splitlines():
+        path, octal = line.rsplit("\t", 1)
+        mode = int(octal, 8)
+        if stat.S_ISLNK(mode):
+            continue
+        required = 0o555 if stat.S_ISDIR(mode) or mode & 0o111 else 0o444
+        if mode & required != required:
+            raise ValueError(f"安装后普通用户无法读取或执行 {path} ({octal})")
+
+
 def build_installer(app, output):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     if app.name != "PURE RGB.app" or info["CFBundleIdentifier"] != APP_ID or not info.get("PURE RGB Portable"):
@@ -57,6 +78,7 @@ def build_installer(app, output):
         staged_app = root / app.name
         subprocess.run(["/usr/bin/ditto", "--norsrc", "--noextattr", app, staged_app], check=True)
         subprocess.run(["/usr/bin/xattr", "-cr", staged_app], check=True)
+        prepare_permissions(root)
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", staged_app], check=True)
         # Recheck the signed payload just before packaging. Older released apps
         # predate this diagnostic and use their original packaging path.
@@ -110,6 +132,11 @@ def build_installer(app, output):
             "/usr/bin/productbuild", "--distribution", distribution, "--resources", resources,
             "--package-path", work, "--version", version, "--identifier", f"{APP_ID}.installer", product,
         ], check=True)
+        expanded = work / "expanded"
+        subprocess.run(["/usr/sbin/pkgutil", "--expand", product, expanded], check=True)
+        check_permissions(subprocess.check_output(
+            ["/usr/bin/lsbom", "-p", "fm", expanded / payload.name / "Bom"], text=True,
+        ))
         # Publish on the destination filesystem without overwriting a release.
         with NamedTemporaryFile(prefix=".pure-rgb-installer-", dir=output.parent) as staged:
             with product.open("rb") as stream:

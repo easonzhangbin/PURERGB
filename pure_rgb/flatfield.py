@@ -37,6 +37,7 @@ FILE_FILTER = (
     + " ".join(f"*{s} *{s.upper()}" for s in RAW_EXTENSIONS)
     + " *.npz *.NPZ);;增益 NPZ (*.npz *.NPZ)"
 )
+MONO_FILE_FILTER = "单色平场 DNG 或增益 NPZ (*.dng *.DNG *.npz *.NPZ)"
 FLATFIELD_STRENGTH_MIN = 0.0
 FLATFIELD_STRENGTH_MAX = 4.0
 FLATFIELD_EDGE_BOOST_MIN = 0.0
@@ -435,6 +436,17 @@ def _register_render_gain(gain):
     return identifier
 
 
+def calibration_source(path, raw_import):
+    from .raw_import import STANDARD_MONO_IMPORT, file_identity
+
+    source = {"path": str(path), "file_identity": file_identity(path)}
+    if raw_import == STANDARD_MONO_IMPORT and path.suffix.lower() != ".npz":
+        if path.suffix.lower() != ".dng":
+            raise ValueError("单色 RGB 需要单色平场 DNG 或增益 NPZ。")
+        source["mono"] = True
+    return source
+
+
 def capture_info(path):
     # Keep only EXIF and sensor dimensions. Mapping and calibration validation
     # still run for each reference, even when the RAW itself has not changed.
@@ -476,18 +488,36 @@ def _read_capture_info(path):
         except (TypeError, ValueError, ZeroDivisionError):
             return None
 
-    with rawpy.imread(str(path)) as raw:
+    dng = Path(path).suffix.lower() == ".dng"
+    # A header suffices for DNG geometry. Only the reference needs unpacking.
+    with (rawpy.RawPy() if dng else rawpy.imread(str(path))) as raw:
+        if dng:
+            raw.open_file(str(path))
+        mono = dng and raw.num_colors == 1
         sizes = raw.sizes
         shape = [int(sizes.height), int(sizes.width), 3]
         geometry = {
             "raw_shape": [int(sizes.raw_height), int(sizes.raw_width)],
             "visible_origin_raw": [int(sizes.left_margin), int(sizes.top_margin)],
         }
+    make = text(exif.get("0th", {}).get(271))
+    model = text(exif.get("0th", {}).get(272))
+    if mono:
+        # Some industrial DNG writers store camera tags only in the thumbnail IFD.
+        from tifffile import TiffFile
+
+        with TiffFile(path) as tif:
+            tags = tif.pages[0].tags
+            if 50706 not in tags:
+                raise ValueError("单色平场需要有效的 DNG 版本信息。")
+            make = make or text(tags.valueof(271))
+            model = model or text(tags.valueof(272))
     return {
         "sensor_shape": shape,
         "raw_geometry": geometry,
-        "make": text(exif.get("0th", {}).get(271)),
-        "model": text(exif.get("0th", {}).get(272)),
+        **({"monochrome_dng": True} if mono else {}),
+        "make": make,
+        "model": model,
         "aperture": ratio(exif.get("Exif", {}).get(33437)),
         "focal_length": ratio(exif.get("Exif", {}).get(37386)),
         "focal_length_35mm": ratio(exif.get("Exif", {}).get(41989)),
@@ -692,6 +722,24 @@ def read_gain(path):
     return gain, provenance
 
 
+def _mono_reference(path, capture):
+    """Share one linear, unoriented sensor response across the three exposures."""
+    import rawpy
+    from .raw_mono_import import inspect_mono_header, normalized_mono_plane
+
+    header = inspect_mono_header(path)
+    plan = header["plan"]
+    height, width, _ = capture["sensor_shape"]
+    if plan.visible_roi != (0, 0, width, height):
+        raise ValueError("单色 DNG 平场需使用完整的可见传感器画幅。")
+    with rawpy.imread(str(path)) as raw:
+        if raw.num_colors != 1:
+            raise ValueError("单色平场需要单通道 DNG。")
+        plane, evidence = normalized_mono_plane(raw, plan)
+    capture["monochrome_sensor"] = evidence
+    return np.broadcast_to(plane[..., None], (height, width, 3)), header["orientation"]
+
+
 def prepare_calibration(calibration, directory, targets=()):
     from .raw_import import file_identity
 
@@ -721,28 +769,35 @@ def prepare_calibration(calibration, directory, targets=()):
             if sha256(gain_path) != digest:
                 raise ValueError("已冻结的平场增益文件发生变化")
         else:
-            from negpy.features.process.models import DemosaicMode
-            from negpy.services.rendering.image_processor import ImageProcessor
-
             capture = capture_info(path)
-            pixels, metadata = ImageProcessor(use_gpu=False)._decode_sensor_rgb(
-                str(path), True, wb_override=[1, 1, 1, 1], highlight_mode=0,
-                demosaic=DemosaicMode.AHD,
-            )
-            if pixels.dtype != np.uint16:
-                raise ValueError("RAW 平场解码未返回原生线性 RGB16")
-            gain, reference, quality = gain_from_linear(
-                pixels.astype(np.float32) / 65535
-            )
-            capture["sensor_shape"] = list(pixels.shape)
+            mono = capture.get("monochrome_dng", False)
+            if calibration.get("mono") and not mono:
+                raise ValueError("单色 RGB 平场需要单通道 DNG 或增益 NPZ，不能使用拜耳 RAW。")
+            if mono:
+                linear, orientation = _mono_reference(path, capture)
+            else:
+                from negpy.features.process.models import DemosaicMode
+                from negpy.services.rendering.image_processor import ImageProcessor
+
+                pixels, metadata = ImageProcessor(use_gpu=False)._decode_sensor_rgb(
+                    str(path), True, wb_override=[1, 1, 1, 1], highlight_mode=0,
+                    demosaic=DemosaicMode.AHD,
+                )
+                if pixels.dtype != np.uint16:
+                    raise ValueError("RAW 平场解码未返回原生线性 RGB16")
+                linear = pixels.astype(np.float32) / 65535
+                orientation = int(metadata.get("orientation", 1))
+                capture["sensor_shape"] = list(pixels.shape)
+            gain, reference, quality = gain_from_linear(linear)
             provenance = {
                 "version": 1,
                 "algorithm": "NegPy-0.72-compute_gain-sensor-v1",
                 "source": {"path": str(path), "sha256": source_digest},
                 "capture": capture,
-                "orientation": int(metadata.get("orientation", 1)),
+                "orientation": orientation,
                 "quality": quality,
-                "decode": "Full sensor RGB; linear gamma=1; neutral WB; fixed white level; user_flip=0; highlight reconstruction=0",
+                "decode": ("Single sensor plane; black/white normalized; shared RGB gain; user_flip=0" if mono else
+                           "Full sensor RGB; linear gamma=1; neutral WB; fixed white level; user_flip=0; highlight reconstruction=0"),
                 "scope": "Single broadband reference; existing post-triplet-merge gain path, not per-LED calibration",
             }
             compatibility_report = compatibility(provenance, targets)
